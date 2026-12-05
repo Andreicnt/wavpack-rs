@@ -114,3 +114,16 @@ pub fn be_nice() -> String {
     }
     done.join(", ")
 }
+
+/// glibc only: every allocation of 1 MiB or more gets its own memory mapping, which goes
+/// back to the OS when it is freed. (By default glibc raises that threshold, up to 32 MiB,
+/// each time such a block is freed; the multi-megabyte wrapper trailers and stream
+/// buffers of the worker threads then stay in the per-thread heaps, and the resident size
+/// grows with every large trailer seen.)
+pub fn release_large_allocations() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt() only changes an allocator parameter; called before any thread starts.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
+}

@@ -17,9 +17,12 @@ For every audio file under the given paths and every requested mode it
    wrapper trailer from the stream). Each rebuilt file must have the original's SHA-256.
 
 Everything is streamed: memory stays bounded whatever the file size (50 MB peak for a
-4.4 GB RF64 file; plus a few copies of the header and trailer per file in progress, so
-about 200 MB with two threads on files with a 20 MB `axml`), and the source is only read
-(opened read-only, with
+4.4 GB RF64 file), plus up to three copies of the header and trailer for each file in
+progress (the source's; the wavpack-rs encoder's and then the encoded final blocks, or a
+decoder's). On
+Linux (glibc) every allocation of 1 MiB or more is returned to the OS when freed, so large
+wrappers do not pile up in the heaps of the worker threads: three threads over files with
+26 MB trailers peak at about 260 MB. The source is only read (opened read-only, with
 `O_NOATIME` on Linux when permitted; nothing is ever written next to it).
 
 Formats: RIFF/WAVE and BWF (`.wav`, `.bwf`), RF64 and BW64 (`ds64`, > 4 GB), Sony Wave64
@@ -31,7 +34,7 @@ listed in the report but not checked. Compressed formats in WAV (MP3, ADPCM, ...
 float, DST-compressed DSDIFF and broken headers are reported as *unsupported* with the
 reason; they never stop the run.
 
-## The rule: FATAL vs benign
+## The rule: FATAL, stream difference, limit
 
 * **FATAL**: a rebuilt file differs from the original (any of the 4 paths, any mode). The
   report gives the path (`wv(R) -> Rust`, `wv(R) -> C`, `wv(C) -> Rust`, `wv(C) -> C`), the
@@ -39,21 +42,42 @@ reason; they never stop the run.
   number) or the trailer. **The FATAL count must be 0.** The exit status is 1 if it is not.
 * **Stream difference**: `.wv(R)` and `.wv(C)` differ but every rebuilt file is exact. The
   report gives the first differing block, its first frame and the largest number of
-  significant bits of the samples in it.
-  * *benign*: libwavpack is a portable-C build (no x86-64 assembly: aarch64 Linux, Apple
-    Silicon, or an x86-64 build without asm) and that block has at most 4 significant bits.
-    libwavpack's portable `log2buffer()` applies its limit only to values >= 256, its x86-64
-    assembly to every value; wavpack-rs follows the assembly, so the two can choose
-    different (equally valid) filters for very quiet blocks, in the extra modes (`-xN`) of
-    mono streams. On an x86-64 assembly build there must be no stream difference at all.
-  * *unexplained*: anything else. Not fatal (the audio is safe), but report it.
-* **Limit** (not fatal): the header is larger than a WavPack stream can carry. libwavpack's
-  reader accepts at most 17 metadata-only blocks (of 1 MB) before the first audio block and
-  keeps at most 16 MiB of wrapper data; wavpack-rs mirrors the 17-block rule. A header above
-  about 16 MB (for example an ADM `axml` chunk of 20 MB placed *before* the audio) can be
-  encoded but not decoded by either library; the `wavpack` CLI refuses such files (it
-  rejects header chunks above 4 MB). The encoders are still compared byte for byte.
-  An `axml` chunk *after* the audio is part of the trailer, which has no such limit.
+  significant bits of the samples in it. There should be none, on any CPU: libwavpack has
+  two versions of `log2buffer()`, the x86-64 assembly (x86-64 builds) and the portable C
+  code (aarch64 Linux, Apple Silicon, x86-64 built without asm), which can choose different
+  (equally valid) filters for blocks with at most 4 significant bits. At start-up
+  wvcrosscheck finds out which one the linked libwavpack uses (it encodes a short probe
+  signal for which the two differ, and checks the answer against the build) and sets
+  wavpack-rs's `EncodeConfig::log2_portable` to match, so the streams must be byte-identical
+  either way. Not fatal (the audio is safe), but report it. (wvcrosscheck 0.1.0 compared a
+  portable-C libwavpack with wavpack-rs's default, the assembly behaviour, and classified
+  such differences as *benign*.)
+* **Limit** (not fatal): a wrapper larger than libwavpack can read back.
+  * *Header*: libwavpack's reader accepts at most 17 metadata-only blocks (of 1 MB) before
+    the first audio block and keeps at most 16 MiB of wrapper data; wavpack-rs mirrors the
+    17-block rule. A header above about 16 MB (for example an ADM `axml` chunk of 20 MB
+    placed *before* the audio) can be encoded but not decoded by either library; the
+    `wavpack` CLI refuses such files (it rejects header chunks above 4 MB). The encoders are
+    still compared byte for byte.
+  * *Trailer*: the trailer is stored in pieces of at most 1,000,000 bytes, and libwavpack's
+    reader adds a piece to the wrapper data only while it holds less than 16 MiB
+    (`MAX_WRAPPER_BYTES`; `read_wrapper_data()` in open_utils.c, `WavpackUnpackSamples()` in
+    unpack_utils.c). After the header has been taken, as `wvunpack` and wvcrosscheck do,
+    it therefore returns at most the first 17,000,000 bytes of the trailer: a trailer of
+    17,000,000 bytes or less comes back whole, a larger one (Pro Tools `DGDA` chunks after
+    the audio reach 18 to 26 MB) is cut to 17,000,000 bytes. wvcrosscheck predicts the
+    cut from the stream's trailer pieces and classifies a libwavpack rebuild as `limit`
+    ("libwavpack's reader keeps only N of the M bytes of the wrapper trailer; wavpack-rs
+    rebuilds it exactly") when it is exactly the original cut there and every wavpack-rs
+    decode rebuilt the file exactly. Anything else is FATAL.
+
+    The `wavpack` CLI refuses to compress a WAV file with more than 16 MB of non-audio data
+    ("this .WAV file has over 16 MB of extra RIFF data, probably is corrupt!"), so it never
+    makes such a `.wv`. Given one (made with the library), `wvunpack` 5.8.1 **silently**
+    writes the shortened file: no warning, exit status 0, `wvunpack -v` reports it as
+    verified; only `wvunpack -ss` shows the full trailer size. Re-encoding the `.wv` with
+    `wavpack` keeps the shortened trailer. wavpack-rs's decoder returns the whole trailer.
+    Details and a reproducer: [docs/upstream-notes.md](../docs/upstream-notes.md).
 
 ## Building
 
@@ -86,8 +110,9 @@ brew install wavpack pkg-config        # macOS
 cargo build --release -p wvcrosscheck
 ```
 
-A system library does not say whether it was built with the x86-64 assembly; the report
-then shows `unknown` (and stream differences cannot be classified as benign on x86-64).
+A system library does not say whether it was built with the x86-64 assembly; wvcrosscheck
+finds out with its `log2buffer()` probe (see above) and reports it as `yes (system
+library; found by a log2buffer() probe)` or `no (...)`.
 
 **Prebuilt binaries.** Every release of the repository (tags `v*`) has
 `wvcrosscheck-<tag>-<target>.tar.gz` for `linux-x86_64` (glibc 2.35 or newer, e.g. Ubuntu
@@ -95,10 +120,10 @@ then shows `unknown` (and stream differences cannot be classified as benign on x
 plus `SHA256SUMS`. For machines without internet, download on a connected machine and copy:
 
 ```sh
-gh release download v0.1.0 -R Andreicnt/wavpack-rs -p 'wvcrosscheck-*-linux-aarch64.tar.gz' -p SHA256SUMS
-# or: curl -LO https://github.com/Andreicnt/wavpack-rs/releases/download/v0.1.0/wvcrosscheck-v0.1.0-linux-aarch64.tar.gz
+gh release download v0.1.1 -R Andreicnt/wavpack-rs -p 'wvcrosscheck-*-linux-aarch64.tar.gz' -p SHA256SUMS
+# or: curl -LO https://github.com/Andreicnt/wavpack-rs/releases/download/v0.1.1/wvcrosscheck-v0.1.1-linux-aarch64.tar.gz
 sha256sum -c --ignore-missing SHA256SUMS      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
-scp wvcrosscheck-v0.1.0-linux-aarch64.tar.gz spark:
+scp wvcrosscheck-v0.1.1-linux-aarch64.tar.gz spark:
 ```
 
 On macOS, a binary copied from elsewhere may need `xattr -d com.apple.quarantine wvcrosscheck`.
@@ -172,14 +197,14 @@ short still yields every complete record). A record has:
   partial frames, ...), `sha256`, `elapsed_s`;
 * `modes`: per mode `wv_rust_bytes`, `wv_c_bytes`, `ratio_rust` / `ratio_c` (`.wv` size /
   original file size), `streams_identical`, `stream_diff` (block, byte offset, frame,
-  `max_significant_bits`, `class`: benign / unexplained), `encode` (seconds and MB/s of
+  `max_significant_bits`, `class`: unexplained), `encode` (seconds and MB/s of
   audio for Rust and C), `decodes` (per path: `ok`, `sha256`, `rebuilt_bytes`, seconds, MB/s,
   and on failure `first_diff_offset`, `first_diff_region`, `error`, `limit`),
   `leading_metadata_blocks`, `fatal`.
 
 `FILE.md` has the environment (CPU, cores, SIMD in use, OS, rustc, libwavpack version and
 whether it has the x86-64 assembly), the FATAL count and list, the stream differences
-(benign / unexplained), the limits, the unsupported files, totals by container, channel
+(there should be none), the limits, the unsupported files, totals by container, channel
 count, bit depth, sample rate, ADM and DSD, compression ratios and speeds (Rust vs C;
 median, p10, p90), the slowest and the largest files, and the peak memory of the run.
 
@@ -211,10 +236,14 @@ that every byte of any file comes back:
 ## Tests
 
 * `cargo test --release -p wvcrosscheck`: writes WAV/BWF/RF64/BW64 (incl. 20-in-24-bit
-  with and without zero padding, 8-bit, float, odd chunks), Wave64, DSF (LSB and MSB first,
-  partial last block, ID3 metadata) and DSDIFF (stereo, 5.1, DST) files by hand plus broken
-  ones, runs the binary and checks the report (0 FATAL, statuses, empty temp directory,
-  `--resume`).
+  with and without zero padding, 8-bit, float, odd chunks, a very quiet file on which the
+  two `log2buffer()` versions differ), Wave64, DSF (LSB and MSB first, partial last block,
+  ID3 metadata) and DSDIFF (stereo, 5.1, DST) files by hand plus broken ones, runs the
+  binary and checks the report (0 FATAL, statuses, identical streams, empty temp
+  directory, `--resume`); a WAV with a 20 MB chunk after the audio must be a `limit` with
+  libwavpack's rebuild cut at 17,000,000 trailer bytes and wavpack-rs's exact; and the
+  trailer-cut prediction is compared with what libwavpack really returns for trailers
+  around the limit.
 * Before the first release it was also run over a 102-file synthetic corpus (incl. a 20 MB
   ADM `axml`, RF64/BW64, `bext`/`iXML`/`chna`/`dbmd`, broken files) and a 4.4 GB RF64 file
   (peak RSS 50 MB): 0 FATAL, 0 stream differences.

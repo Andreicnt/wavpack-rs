@@ -9,7 +9,8 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
-use wavpack_rs::EncodeConfig;
+use std::sync::OnceLock;
+use wavpack_rs::{EncodeConfig, Mode};
 
 #[repr(C)]
 struct WavpackStreamReader64 {
@@ -89,26 +90,61 @@ pub fn library_version() -> String {
     unsafe { CStr::from_ptr(WavpackGetLibraryVersionString()).to_string_lossy().into_owned() }
 }
 
-/// Whether the linked libwavpack contains the x86-64 assembly: known for a library built by
-/// build.rs; for a system library, looked up as a dynamic symbol (often hidden by the
-/// library's export list, then "unknown").
-pub fn asm_status() -> String {
-    let built = env!("WVX_LIB_ASM");
-    if built != "unknown" {
-        return built.to_string();
-    }
-    #[cfg(unix)]
-    {
-        for sym in [c"unpack_decorr_stereo_pass_cont_x64", c"pack_decorr_stereo_pass_cont_x64", c"log2buffer_x64"] {
-            // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name only looks the
-            // symbol up; the pointer is not used.
-            let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr()) };
-            if !p.is_null() {
-                return "yes (x64 symbols found in the loaded library)".into();
-            }
+/// Which `log2buffer()` the linked libwavpack uses: `Ok(true)` for the x86-64 assembly
+/// (`log2buffer_x64`), `Ok(false)` for the portable C code. Determined once, at run time:
+/// libwavpack encodes a probe signal (mono, 2 significant bits in 32-bit samples, 4676 zeros
+/// then 1433 samples of -1, high mode), for which the two versions choose different filters,
+/// and its stream must equal wavpack-rs's stream with `log2_portable` off (assembly) or on
+/// (portable). For a library built by build.rs the answer must agree with the build
+/// (`WVX_LIB_ASM`).
+///
+/// # Errors
+///
+/// If libwavpack's stream matches neither, or contradicts the build.
+pub fn lib_has_asm_log2buffer() -> Result<bool, String> {
+    static ASM: OnceLock<Result<bool, String>> = OnceLock::new();
+    ASM.get_or_init(|| {
+        let mut s = vec![0i32; 4676];
+        s.resize(4676 + 1433, -1 << 30);
+        let mut cfg = EncodeConfig::new(1, 2, 4, false, 44_100, Mode::High);
+        let mut c = CEncoder::new(&cfg, s.len() as u64)?;
+        c.pack(&mut s.clone(), 1)?;
+        c.finish(&[])?;
+        let c = c.take();
+        let asm = wavpack_rs::encode_with(&s, &cfg).map_err(|e| format!("log2buffer probe: {e}"))?;
+        cfg.log2_portable = true;
+        let portable = wavpack_rs::encode_with(&s, &cfg).map_err(|e| format!("log2buffer probe: {e}"))?;
+        let found = if asm == portable {
+            return Err("log2buffer probe: both versions give the same stream".into());
+        } else if c == asm {
+            true
+        } else if c == portable {
+            false
+        } else {
+            return Err("log2buffer probe: libwavpack's stream matches neither log2buffer() version (not libwavpack 5.8.1?)".into());
+        };
+        match env!("WVX_LIB_ASM") {
+            "yes" if !found => Err("libwavpack was built with the x86-64 assembly, but behaves like the portable C code".into()),
+            "no" if found => Err("libwavpack was built without the x86-64 assembly, but behaves like it".into()),
+            _ => Ok(found),
         }
-    }
-    "unknown (system library; the x86-64 symbols are not exported)".into()
+    })
+    .clone()
+}
+
+/// Whether the linked libwavpack has the x86-64 assembly, for the report: "yes" or "no"
+/// (see [`lib_has_asm_log2buffer`]), with how that is known for a system library.
+///
+/// # Errors
+///
+/// As [`lib_has_asm_log2buffer`].
+pub fn asm_status() -> Result<String, String> {
+    let asm = lib_has_asm_log2buffer()?;
+    let yes_no = if asm { "yes" } else { "no" };
+    Ok(match env!("WVX_LIB_ASM") {
+        "unknown" => format!("{yes_no} (system library; found by a log2buffer() probe)"),
+        _ => yes_no.to_string(),
+    })
 }
 
 // ---------------------------------------------------------------- encoder
@@ -219,14 +255,15 @@ impl CEncoder {
 
     /// `WavpackFlushSamples()`, `WavpackAddWrapper(trailer)`, `WavpackFlushSamples()`.
     pub fn finish(&mut self, trailer: &[u8]) -> Result<(), String> {
-        // SAFETY: the context is open; the trailer copy outlives the call.
+        // SAFETY: the context is open. WavpackAddWrapper() takes a non-const pointer but
+        // only copies from it (add_to_metadata() memcpy()s the data into its own buffers),
+        // so the trailer is passed without making a copy; it outlives the call.
         unsafe {
             if WavpackFlushSamples(self.wpc) == 0 {
                 return Err(self.error("WavpackFlushSamples"));
             }
             if !trailer.is_empty() {
-                let mut t = trailer.to_vec();
-                if WavpackAddWrapper(self.wpc, t.as_mut_ptr() as *mut c_void, t.len() as u32) == 0 {
+                if WavpackAddWrapper(self.wpc, trailer.as_ptr() as *mut c_void, trailer.len() as u32) == 0 {
                     return Err(self.error("WavpackAddWrapper (trailer)"));
                 }
                 if WavpackFlushSamples(self.wpc) == 0 {
@@ -399,28 +436,29 @@ impl CDecoder {
         self.total
     }
 
-    /// Take the wrapper data collected so far (the header right after opening).
-    pub fn take_wrapper(&mut self) -> Vec<u8> {
-        // SAFETY: the pointer/length pair comes from libwavpack and is copied before the
+    /// Hand the wrapper data collected so far (the header right after opening) to `f`, then
+    /// free it (no copy is made).
+    pub fn take_wrapper(&mut self, f: impl FnOnce(&[u8])) {
+        // SAFETY: the pointer/length pair comes from libwavpack and is only used before the
         // wrapper is freed.
         unsafe {
             let n = WavpackGetWrapperBytes(self.wpc) as usize;
-            let v = if n > 0 { std::slice::from_raw_parts(WavpackGetWrapperData(self.wpc), n).to_vec() } else { Vec::new() };
+            f(if n > 0 { std::slice::from_raw_parts(WavpackGetWrapperData(self.wpc), n) } else { &[] });
             WavpackFreeWrapper(self.wpc);
-            v
         }
     }
 
     /// After the last sample: the trailing wrapper, read the way wvunpack gets it (what the
-    /// decoder collected, else `WavpackSeekTrailingWrapper()`).
-    pub fn trailer(&mut self) -> Vec<u8> {
+    /// decoder collected, else `WavpackSeekTrailingWrapper()`), handed to `f` as
+    /// [`CDecoder::take_wrapper`] does.
+    pub fn trailer(&mut self, f: impl FnOnce(&[u8])) {
         // SAFETY: the context is open.
         unsafe {
             if WavpackGetWrapperBytes(self.wpc) == 0 {
                 WavpackSeekTrailingWrapper(self.wpc);
             }
         }
-        self.take_wrapper()
+        self.take_wrapper(f)
     }
 
     /// `WavpackUnpackSamples()`: up to `frames` frames into `buf` (resized); returns the

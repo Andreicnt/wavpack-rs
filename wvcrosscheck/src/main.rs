@@ -225,7 +225,7 @@ fn environment() -> Value {
         "os": os_name(),
         "rustc": env!("WVX_RUSTC"),
         "libwavpack": format!("{} ({})", ffi::library_version(), env!("WVX_LIB_KIND")),
-        "libwavpack_x86_64_asm": ffi::asm_status(),
+        "libwavpack_x86_64_asm": ffi::asm_status().unwrap_or_else(|e| die(&format!("libwavpack: {e}"))),
         "host": "",
     })
 }
@@ -328,8 +328,8 @@ extern "C" fn on_signal(_: libc::c_int) {
 fn install_signals() {
     // SAFETY: installing a handler that only touches an atomic and calls _exit.
     unsafe {
-        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
 }
 
@@ -357,6 +357,7 @@ fn peak_rss_mb() -> f64 {
 }
 
 fn main() {
+    io::release_large_allocations();
     let o = parse_args();
     let nice = if o.nice { io::be_nice() } else { String::new() };
     install_signals();
@@ -459,7 +460,7 @@ fn main() {
     let ctx = Arc::new(Ctx {
         tmp: o.tmp.clone(),
         all_decodes: o.all_decodes,
-        c_asm: ffi::asm_status(),
+        log2_portable: !ffi::lib_has_asm_log2buffer().unwrap_or_else(|e| die(&format!("libwavpack: {e}"))),
         stop: AtomicBool::new(false),
         reserved: AtomicU64::new(0),
         work_done: AtomicU64::new(0),

@@ -245,7 +245,7 @@ pub fn summary(env: &Value, recs: &[Value], run_note: &str) -> String {
 
     o.push_str("\n## Result\n\n");
     o.push_str(&format!(
-        "- **FATAL mismatches: {}**{}\n- stream differences, benign (portable-C libwavpack, <= 4 significant bits): {}\n- stream differences, unexplained (not fatal: every rebuilt file matched): {}\n- libwavpack format limits (not fatal): {}\n- unsupported files: {}\n- errors: {}\n- .wv files listed, not checked: {}\n",
+        "- **FATAL mismatches: {}**{}\n- stream differences, benign (only in records of wvcrosscheck 0.1.0): {}\n- stream differences, unexplained (not fatal: every rebuilt file matched): {}\n- libwavpack format limits (not fatal): {}\n- unsupported files: {}\n- errors: {}\n- .wv files listed, not checked: {}\n",
         fatal.len(),
         if fatal.is_empty() { " (must be 0)" } else { " -- MUST BE 0, see the list below" },
         benign.len(),
@@ -346,11 +346,15 @@ pub fn summary(env: &Value, recs: &[Value], run_note: &str) -> String {
          - **FATAL**: a file rebuilt from a WavPack stream (wrapper header + decoded audio + wrapper trailer) \
          is not bit-identical to the original. Any FATAL is a bug and must be investigated.\n\
          - **Stream difference**: the .wv made by wavpack-rs and the one made by libwavpack differ, but both \
-         rebuild the original exactly. *Benign* when libwavpack is the portable-C build (no x86-64 assembly) and \
-         the first differing block has at most 4 significant bits: the portable `log2buffer()` makes another \
-         (equally valid) choice there. Otherwise *unexplained*: report it.\n\
-         - **Limit**: the file's wrapper header is larger than libwavpack can read back (at most 17 metadata blocks \
-         of 1 MB before the first audio block, 16 MiB of wrapper data); the wavpack CLI refuses such files.\n",
+         rebuild the original exactly. wavpack-rs is set to the `log2buffer()` version of the linked libwavpack \
+         (x86-64 assembly or portable C, `EncodeConfig::log2_portable`), so there should be none: report it. \
+         (*Benign* appears only in records of wvcrosscheck 0.1.0, which compared a portable-C libwavpack with \
+         the assembly behaviour and excused blocks of at most 4 significant bits.)\n\
+         - **Limit**: a wrapper larger than libwavpack can read back. A header: at most 17 metadata blocks of \
+         1 MB before the first audio block, 16 MiB of wrapper data; the wavpack CLI refuses such files. A \
+         trailer: libwavpack's reader adds a trailer piece (at most 1,000,000 bytes each) only while it holds \
+         less than 16 MiB, so it returns only the first 17,000,000 bytes or so; a limit when libwavpack's \
+         rebuild is the original cut exactly there and wavpack-rs rebuilt the file exactly.\n",
     );
     o
 }

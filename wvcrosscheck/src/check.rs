@@ -66,8 +66,10 @@ impl ModeSpec {
 pub struct Ctx {
     pub tmp: PathBuf,
     pub all_decodes: bool,
-    /// libwavpack has the x86-64 assembly ("yes"), not ("no"), or unknown
-    pub c_asm: String,
+    /// libwavpack is the portable C build (no x86-64 assembly `log2buffer()`): wavpack-rs
+    /// is then run with `EncodeConfig::log2_portable`, so the streams must still be
+    /// byte-identical
+    pub log2_portable: bool,
     pub stop: AtomicBool,
     /// temp space promised to files in progress
     pub reserved: AtomicU64,
@@ -83,6 +85,11 @@ const MAX_LEADING_META_BLOCKS: u32 = 17;
 /// libwavpack keeps at most this much wrapper data when reading (MAX_WRAPPER_BYTES is
 /// 16 MiB, checked before each up-to-1 MB piece is added).
 const C_WRAPPER_LIMIT: u64 = 16_000_000;
+/// libwavpack's `MAX_WRAPPER_BYTES` (wavpack_local.h). Its reader adds a wrapper sub-block
+/// to the wrapper data only while it holds less than this (`read_wrapper_data()` in
+/// open_utils.c), and `WavpackUnpackSamples()` stops reading blocks once it holds this
+/// much (unpack_utils.c).
+const MAX_WRAPPER_BYTES: u64 = 16_777_216;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -207,8 +214,9 @@ fn run_modes(ctx: &Ctx, path: &Path, f: &File, l: &Layout, modes: &[ModeSpec], r
         rec.insert("unsupported".into(), json!(format!("{} header + {} trailer bytes: too much non-audio data to hold as wrapper", l.audio_off, l.trailer_len())));
         return Ok(());
     }
-    let header = io::read_vec(f, 0, l.audio_off as usize).map_err(|e| format!("read header: {e}"))?;
-    let trailer = io::read_vec(f, l.trailer_off(), l.trailer_len() as usize).map_err(|e| format!("read trailer: {e}"))?;
+    // (one copy of each per file: moved into each mode's configuration and back)
+    let mut header = io::read_vec(f, 0, l.audio_off as usize).map_err(|e| format!("read header: {e}"))?;
+    let mut trailer = io::read_vec(f, l.trailer_off(), l.trailer_len() as usize).map_err(|e| format!("read trailer: {e}"))?;
 
     // temp space: both streams of one mode at a time (never larger than ~ the file)
     let need = 2 * l.file_len + (64 << 20);
@@ -229,7 +237,13 @@ fn run_modes(ctx: &Ctx, path: &Path, f: &File, l: &Layout, modes: &[ModeSpec], r
     let unit = l.file_len / (modes.len() as u64 * passes(ctx.all_decodes)).max(1);
     for m in modes {
         let mr = loop {
-            match run_mode(ctx, f, l, m, &header, &trailer, &ext, full_bits, &mut orig, unit)? {
+            let mut cfg = encode_config(l, m, &ext, full_bits, ctx.log2_portable);
+            cfg.wrapper_header = Some(std::mem::take(&mut header));
+            cfg.wrapper_trailer = (!trailer.is_empty()).then(|| std::mem::take(&mut trailer));
+            let r = run_mode(ctx, f, l, m, &cfg, full_bits, &mut orig, unit);
+            header = cfg.wrapper_header.take().unwrap_or_default();
+            trailer = cfg.wrapper_trailer.take().unwrap_or_default();
+            match r? {
                 ModeRun::Done(v) => break v,
                 ModeRun::PaddingNotZero => {
                     full_bits = true;
@@ -257,7 +271,9 @@ enum ModeRun {
     PaddingNotZero,
 }
 
-fn encode_config(l: &Layout, m: &ModeSpec, header: &[u8], trailer: &[u8], ext: &str, full_bits: bool) -> EncodeConfig {
+/// The configuration of a mode, without the wrapper header and trailer (the caller moves
+/// them in).
+fn encode_config(l: &Layout, m: &ModeSpec, ext: &str, full_bits: bool, log2_portable: bool) -> EncodeConfig {
     let (bits, bytes, float) = match l.fmt {
         SampleFmt::Pcm { bytes } => (if full_bits { bytes * 8 } else { l.bits }, bytes, false),
         SampleFmt::Float32 => (32, 4, true),
@@ -269,8 +285,7 @@ fn encode_config(l: &Layout, m: &ModeSpec, header: &[u8], trailer: &[u8], ext: &
     cfg.qmode = l.qmode;
     cfg.file_format = l.kind.file_format();
     cfg.file_extension = Some(ext.to_string());
-    cfg.wrapper_header = Some(header.to_vec());
-    cfg.wrapper_trailer = (!trailer.is_empty()).then(|| trailer.to_vec());
+    cfg.log2_portable = log2_portable;
     cfg
 }
 
@@ -280,20 +295,12 @@ fn step_frames(l: &Layout) -> u64 {
     ((STEP / fb / g).max(1)) * g
 }
 
+/// One mode of one file. `cfg` comes from [`encode_config`] (with `full_bits`) plus the
+/// file's wrapper header and trailer.
 #[allow(clippy::too_many_arguments)]
-fn run_mode(
-    ctx: &Ctx,
-    f: &File,
-    l: &Layout,
-    m: &ModeSpec,
-    header: &[u8],
-    trailer: &[u8],
-    ext: &str,
-    full_bits: bool,
-    orig: &mut Option<(String, Vec<u64>)>,
-    unit: u64,
-) -> Result<ModeRun, String> {
-    let cfg = encode_config(l, m, header, trailer, ext, full_bits);
+fn run_mode(ctx: &Ctx, f: &File, l: &Layout, m: &ModeSpec, cfg: &EncodeConfig, full_bits: bool, orig: &mut Option<(String, Vec<u64>)>, unit: u64) -> Result<ModeRun, String> {
+    let header = cfg.wrapper_header.as_deref().unwrap_or_default();
+    let trailer = cfg.wrapper_trailer.as_deref().unwrap_or_default();
     let nch = l.channels as usize;
     let mut wv_r = io::anon_temp(&ctx.tmp, "R").map_err(|e| format!("temp file in --tmp: {e}"))?;
     let mut wv_c = io::anon_temp(&ctx.tmp, "C").map_err(|e| format!("temp file in --tmp: {e}"))?;
@@ -307,9 +314,9 @@ fn run_mode(
         SampleFmt::Pcm { bytes } if !full_bits && l.bits < bytes * 8 => ((1u64 << (bytes * 8 - l.bits)) - 1) as i32,
         _ => 0,
     };
-    let mut renc = StreamEncoder::new(&cfg, l.frames).map_err(|e| format!("wavpack-rs encoder: {e}"))?;
+    let mut renc = StreamEncoder::new(cfg, l.frames).map_err(|e| format!("wavpack-rs encoder: {e}"))?;
     let t = Instant::now();
-    let mut cenc = CEncoder::new(&cfg, l.frames).map_err(|e| format!("libwavpack encoder: {e}"))?;
+    let mut cenc = CEncoder::new(cfg, l.frames).map_err(|e| format!("libwavpack encoder: {e}"))?;
     let mut c_secs = t.elapsed().as_secs_f64();
     let mut r_secs = 0.0;
     let step = step_frames(l) * l.frame_bytes();
@@ -359,19 +366,22 @@ fn run_mode(
         }
         *orig = Some((sha, pieces));
     }
+    // (one encoder's final blocks, which hold the whole trailer, are written out before the
+    // other's are made, so that only one copy of them is in memory at a time)
     let t = Instant::now();
     renc.finish(&mut rout).map_err(|e| format!("wavpack-rs encoder: {e}"))?;
     r_secs += t.elapsed().as_secs_f64();
+    wv_r.write_all(&rout).map_err(|e| format!("write temp: {e}"))?;
+    r_bytes += rout.len() as u64;
+    drop(rout);
     let t = Instant::now();
     cenc.finish(trailer)?;
     c_secs += t.elapsed().as_secs_f64();
     let cout = cenc.take();
     drop(cenc);
-    wv_r.write_all(&rout).map_err(|e| format!("write temp: {e}"))?;
     wv_c.write_all(&cout).map_err(|e| format!("write temp: {e}"))?;
-    r_bytes += rout.len() as u64;
     c_bytes += cout.len() as u64;
-    drop(rout);
+    drop(cout);
 
     // ---- compare the two streams block by block
     let cmp = compare_streams(&wv_r, r_bytes, &wv_c, c_bytes).map_err(|e| format!("compare: {e}"))?;
@@ -385,7 +395,6 @@ fn run_mode(
     mr.insert("streams_identical".into(), json!(identical));
     if let Some(d) = &cmp.first_diff {
         let sig = significant_bits(f, l, d.block_index, d.block_samples, full_bits);
-        let benign = !ctx.c_asm.starts_with("yes") && sig.is_some_and(|b| b <= 4);
         mr.insert(
             "stream_diff".into(),
             json!({
@@ -394,12 +403,11 @@ fn run_mode(
                 "block_index": d.block_index,
                 "block_frames": d.block_samples,
                 "max_significant_bits": sig,
-                "class": if benign { "benign" } else { "unexplained" },
-                "why": if benign {
-                    "libwavpack without x86-64 assembly: portable log2buffer() differs for blocks with <= 4 significant bits (see wavpack-rs README)"
-                } else {
-                    "not explained by the known asm/portable log2buffer() difference"
-                },
+                "class": "unexplained",
+                "why": format!(
+                    "wavpack-rs was set to libwavpack's log2buffer() version (log2_portable = {}), so the streams should be identical",
+                    cfg.log2_portable
+                ),
             }),
         );
     }
@@ -414,7 +422,9 @@ fn run_mode(
     let limit_rust = cmp.leading_meta > MAX_LEADING_META_BLOCKS;
     let limit_c = limit_rust || l.audio_off > C_WRAPPER_LIMIT;
     let mut decodes = Vec::new();
-    let mut fatal = false;
+    // failed decodes not excused by the header limit: (index in decodes, decoder, rebuilt
+    // file is the original cut short in the trailer at the length predicted for libwavpack)
+    let mut failed: Vec<(usize, &str, Option<String>)> = Vec::new();
     let mut limit = false;
     for (si, (stream, slen, sname)) in [(&wv_r, r_bytes, "wv(R)"), (&wv_c, c_bytes, "wv(C)")].into_iter().enumerate() {
         for dec in ["Rust", "C"] {
@@ -446,7 +456,12 @@ fn run_mode(
                             d.insert("limit".into(), json!(limit_text(dec, cmp.leading_meta, l.audio_off)));
                             limit = true;
                         } else {
-                            fatal = true;
+                            let cut = if dec == "C" && o.first_diff == Some(o.len) {
+                                c_trailer_cut(stream, slen, l, o.len).map_err(|e| format!("read stream: {e}"))?
+                            } else {
+                                None
+                            };
+                            failed.push((decodes.len(), dec, cut));
                         }
                     }
                 }
@@ -457,11 +472,25 @@ fn run_mode(
                         d.insert("limit".into(), json!(limit_text(dec, cmp.leading_meta, l.audio_off)));
                         limit = true;
                     } else {
-                        fatal = true;
+                        failed.push((decodes.len(), dec, None));
                     }
                 }
             }
             decodes.push(Value::Object(d));
+        }
+    }
+    // libwavpack's reader keeps only part of a large trailer: not fatal when that is the
+    // only difference (the C rebuild is the original cut exactly where libwavpack's rules
+    // say) and every wavpack-rs decode rebuilt the file exactly
+    let rust_exact = failed.iter().all(|f| f.1 != "Rust");
+    let mut fatal = false;
+    for (i, _, cut) in failed {
+        match cut {
+            Some(text) if rust_exact => {
+                decodes[i]["limit"] = json!(text);
+                limit = true;
+            }
+            _ => fatal = true,
         }
     }
     mr.insert("decodes".into(), Value::Array(decodes));
@@ -479,6 +508,64 @@ fn limit_text(dec: &str, leading: u32, header: u64) -> String {
     } else {
         format!("{dec}: {header}-byte header is above libwavpack's 16 MiB wrapper limit (MAX_WRAPPER_BYTES)")
     }
+}
+
+/// The wrapper data libwavpack's reader returns after the header has been taken: the
+/// wrapper sub-blocks (`ID_RIFF_*` / `ID_ALT_*`) of the metadata-only blocks after the
+/// first audio block, in order, each one added only while less than [`MAX_WRAPPER_BYTES`] are held
+/// (and `WavpackUnpackSamples()` reads no further block once that much is held). Returns
+/// (bytes kept, bytes stored).
+fn c_trailer_kept(stream: &File, len: u64) -> std::io::Result<(u64, u64)> {
+    let (mut pos, mut seen_audio, mut kept, mut stored) = (0u64, false, 0u64, 0u64);
+    while let Some(h) = (pos + 32 <= len).then(|| io::read_vec(stream, pos, 32)).transpose()? {
+        if &h[..4] != b"wvpk" {
+            break;
+        }
+        let size = u32::from_le_bytes(h[4..8].try_into().unwrap()) as u64 + 8;
+        if size < 32 {
+            break;
+        }
+        let samples = u32::from_le_bytes(h[20..24].try_into().unwrap());
+        if seen_audio && samples == 0 && pos + size <= len {
+            let b = io::read_vec(stream, pos + 32, (size - 32) as usize)?;
+            let mut p = 0usize;
+            while p + 2 <= b.len() {
+                let id = b[p];
+                let mut bc = (b[p + 1] as usize) << 1;
+                p += 2;
+                if id & 0x80 != 0 {
+                    if p + 2 > b.len() {
+                        break;
+                    }
+                    bc += ((b[p] as usize) << 9) + ((b[p + 1] as usize) << 17);
+                    p += 2;
+                }
+                let n = if id & 0x40 != 0 { bc.saturating_sub(1) } else { bc } as u64;
+                // ID_RIFF_HEADER, ID_RIFF_TRAILER, ID_ALT_HEADER, ID_ALT_TRAILER
+                if matches!(id & 0x3f, 0x21 | 0x22 | 0x23 | 0x24) && n > 0 {
+                    stored += n;
+                    if kept < MAX_WRAPPER_BYTES {
+                        kept += n;
+                    }
+                }
+                p += bc;
+            }
+        }
+        seen_audio |= samples != 0;
+        pos += size;
+    }
+    Ok((kept, stored))
+}
+
+/// If a C rebuild of `rebuilt_len` bytes that matched the original up to its end is exactly
+/// what libwavpack's trailer limit predicts ([`c_trailer_kept`]), the text for the report.
+fn c_trailer_cut(stream: &File, slen: u64, l: &Layout, rebuilt_len: u64) -> std::io::Result<Option<String>> {
+    let (kept, stored) = c_trailer_kept(stream, slen)?;
+    Ok((stored == l.trailer_len() && kept < stored && rebuilt_len == l.trailer_off() + kept).then(|| {
+        format!(
+            "libwavpack's reader keeps only {kept} of the {stored} bytes of the wrapper trailer (it stops adding wrapper data once it holds 16 MiB, MAX_WRAPPER_BYTES; the trailer is stored in pieces of at most 1,000,000 bytes); wavpack-rs rebuilds it exactly"
+        )
+    }))
 }
 
 /// Where an offset falls: header, audio or trailer.
@@ -676,8 +763,7 @@ fn decode_c(stream: &File, slen: u64, l: &Layout, src: &File, pieces: &[u64]) ->
         return Err(format!("libwavpack: stream has {} frames, expected {}", dec.total_frames(), l.frames));
     }
     let mut rb = Rebuild::new(l, src, pieces);
-    let header = dec.take_wrapper();
-    rb.v.update(&header);
+    dec.take_wrapper(|h| rb.v.update(h));
     let mut buf = Vec::new();
     loop {
         let t = Instant::now();
@@ -688,12 +774,61 @@ fn decode_c(stream: &File, slen: u64, l: &Layout, src: &File, pieces: &[u64]) ->
         }
         rb.samples(&buf);
     }
-    let trailer = dec.trailer();
-    rb.v.update(&trailer);
+    dec.trailer(|t| rb.v.update(t));
     let errors = dec.errors();
     if errors != 0 {
         return Err(format!("libwavpack counted {errors} damaged block(s)"));
     }
     let (sha, len, first_diff) = rb.finish()?;
     Ok(DecodeOut { sha, len, first_diff, secs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A mono 16-bit stream with a wrapper header and trailer of the given sizes, made by
+    /// wavpack-rs (byte-identical to libwavpack's), in an anonymous temp file.
+    fn stream(header: usize, trailer: usize) -> (File, u64) {
+        let s: Vec<i32> = (0..2000).map(|i| ((i * 37) % 200) - 100).collect();
+        let mut cfg = EncodeConfig::new(1, 16, 2, false, 44_100, Mode::Default);
+        cfg.wrapper_header = Some((0..header).map(|i| (i * 7 + 1) as u8).collect());
+        cfg.wrapper_trailer = Some((0..trailer).map(|i| (i * 11 + 2) as u8).collect());
+        let wv = wavpack_rs::encode_with(&s, &cfg).unwrap();
+        let mut f = io::anon_temp(&std::env::temp_dir(), "unit").unwrap();
+        f.write_all(&wv).unwrap();
+        (f, wv.len() as u64)
+    }
+
+    /// What libwavpack really returns as trailer (read the way `decode_c` reads it).
+    fn c_trailer_len(f: &File, len: u64) -> u64 {
+        let mut dec = CDecoder::open(f.try_clone().unwrap(), len).unwrap();
+        dec.take_wrapper(|_| {});
+        let mut buf = Vec::new();
+        while dec.unpack(&mut buf, 4096) > 0 {}
+        let mut n = 0;
+        dec.trailer(|t| n = t.len() as u64);
+        n
+    }
+
+    /// The prediction of how much of the trailer libwavpack keeps matches libwavpack, below,
+    /// at and above its 16 MiB limit, with small and multi-block headers.
+    #[test]
+    fn trailer_limit_prediction_matches_libwavpack() {
+        for (h, t, expect) in [
+            (44, 14_200_000, 14_200_000),
+            (44, 16_000_001, 16_000_001),
+            (44, 16_777_216, 16_777_216),
+            (44, 17_000_000, 17_000_000),
+            (44, 17_000_001, 17_000_000),
+            (44, 20_000_008, 17_000_000),
+            (2_500_000, 26_000_000, 17_000_000),
+        ] {
+            let (f, len) = stream(h, t);
+            let (kept, stored) = c_trailer_kept(&f, len).unwrap();
+            assert_eq!((kept, stored), (expect, t as u64), "header {h}, trailer {t}: prediction");
+            assert_eq!(c_trailer_len(&f, len), kept, "header {h}, trailer {t}: libwavpack");
+        }
+    }
 }
