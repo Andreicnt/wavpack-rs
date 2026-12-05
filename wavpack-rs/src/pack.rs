@@ -119,6 +119,9 @@ pub struct PackCtx {
     pub pending_metadata: Vec<(u8, Vec<u8>)>,
     pub dsd_multiplier: u32,
     pub ave_block_samples: u32,
+    /// `EncodeConfig::log2_portable`: the filter search's `log2buffer()` limit behaves like
+    /// libwavpack's portable C code instead of its x86-64 assembly (see `extra::log_limit`).
+    pub log2_portable: bool,
 }
 
 /// A block under construction: 32-byte header (filled in last by `write_header()`)

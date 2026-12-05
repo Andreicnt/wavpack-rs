@@ -176,8 +176,12 @@ Reference quirks reproduced on purpose (each is commented where it happens):
 * `log2buffer()` applies its limit to every non-zero sample, as libwavpack's x86-64
   assembly (`log2buffer_x64`) does; the portable C version only checks values >= 256. Output
   is therefore identical to the x86-64 build of libwavpack; a libwavpack build without the
-  assembly can produce different (equally valid) streams for blocks whose samples have at
-  most 4 significant bits.
+  assembly (aarch64, Apple Silicon, x86-64 with `--disable-asm`) can produce different
+  (equally valid) streams for blocks whose samples have at most 4 significant bits. Set
+  `EncodeConfig::log2_portable` to get that build's output instead (the filter search's
+  limit is raised to `9 << 8`, which makes the two versions agree; no effect on speed).
+  The differential suite detects which build it is linked with and requires byte identity
+  with either.
 * The C bit writer's behaviour for stray value bits above `nbits` is emulated exactly
   (never triggered by valid encoder state, but kept so the output is identical for every
   input).
@@ -245,7 +249,8 @@ compare them on random data and state, and the whole differential suite can be r
   only.
 * The NEON kernels have been tested under qemu (aarch64 user-mode emulation, golden hashes
   and SIMD-vs-scalar tests), not yet on real ARM hardware.
-* Byte-identity is with libwavpack 5.8.1 as built for x86-64 (see the quirks above).
+* Byte-identity is with libwavpack 5.8.1 as built for x86-64 by default, and with its
+  portable C build when `EncodeConfig::log2_portable` is set (see the quirks above).
 
 ## Upstream synchronisation
 

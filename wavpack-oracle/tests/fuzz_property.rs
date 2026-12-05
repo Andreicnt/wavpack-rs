@@ -4,14 +4,18 @@
 //! Property / fuzz-style tests with a deterministic seeded PRNG (std only).
 //!
 //! 1. Random encoder configurations and random signals: wavpack-rs output must be lossless
-//!    through both decoders and byte-identical to libwavpack.
+//!    through both decoders and byte-identical to libwavpack (with `log2_portable` set to
+//!    match the linked build, see `wavpack_oracle::for_oracle`). The stream of the *other*
+//!    `log2buffer()` version must decode losslessly too, and may differ from libwavpack's
+//!    only from a block with at most 4 significant bits on: those differences are counted
+//!    as benign.
 //! 2. Corrupted streams (bit flips, byte overwrites, truncation, splices, with and without
 //!    re-computed block checksums): wavpack-rs must never panic; whenever it returns Ok, the
 //!    result must equal libwavpack's error-free decode.
 
 mod common;
 use common::*;
-use wavpack_oracle::{oracle_decode, oracle_encode};
+use wavpack_oracle::{first_block_difference, for_oracle, lib_build, oracle_decode, oracle_encode};
 use wavpack_rs::{EncodeConfig, Mode};
 
 fn iterations(default: usize) -> usize {
@@ -118,8 +122,10 @@ fn property_random_configs() {
     let iters = iterations(600);
     let mut rng = Rng::new(0xC0FFEE);
     let mut total_bytes = 0usize;
+    let mut benign = 0usize;
     for it in 0..iters {
         let (cfg, fmt) = random_config(&mut rng);
+        let cfg = for_oracle(&cfg);
         let max_frames = if cfg.channels > 16 { 3000 } else { 60000 };
         let frames = match rng.below(5) {
             0 => 1 + rng.below(8) as usize,
@@ -143,8 +149,27 @@ fn property_random_configs() {
         }
         assert!(rs == c, "{label}: not byte-identical to libwavpack (rs={} c={})", rs.len(), c.len());
         total_bytes += rs.len();
+
+        // the other log2buffer() version: lossless, and different only from a block of
+        // at most 4 significant bits on
+        let mut other_cfg = cfg.clone();
+        other_cfg.log2_portable = !cfg.log2_portable;
+        let other = wavpack_rs::encode_with(&s, &other_cfg).unwrap_or_else(|e| panic!("{label}: encode (other log2buffer): {e}"));
+        if let Some(d) = first_block_difference(&other, &c) {
+            let bits = d.max_significant_bits();
+            assert!(bits.is_some_and(|b| b <= 4), "{label}: other log2buffer() version differs from libwavpack in block {} ({:?} significant bits)", d.block, bits);
+            let o = oracle_decode(&other, None, 0).unwrap_or_else(|e| panic!("{label}: other: oracle open: {e}"));
+            assert!(o.errors == 0 && first_mismatch(&o.samples, &s).is_none(), "{label}: other: oracle decode differs");
+            let (d, _) = wavpack_rs::decode(&other).unwrap_or_else(|e| panic!("{label}: other: decode: {e}"));
+            assert!(first_mismatch(&d, &s).is_none(), "{label}: other: rs decode differs");
+            benign += 1;
+        }
     }
-    eprintln!("property_random_configs: {iters} random configs lossless + byte-identical ({total_bytes} bytes)");
+    eprintln!(
+        "property_random_configs: {iters} random configs lossless + byte-identical to libwavpack ({}; {total_bytes} bytes); \
+         {benign} benign differences of the other log2buffer() version (first differing block <= 4 significant bits, lossless)",
+        lib_build().describe()
+    );
 }
 
 /// Recompute the WavPack 5 block checksum of every block (so corruption reaches the decoder).

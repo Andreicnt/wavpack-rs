@@ -35,6 +35,7 @@ impl Stats {
 }
 
 fn check(samples: &[i32], cfg: &EncodeConfig, label: &str, st: &Stats) {
+    let cfg = &wavpack_oracle::for_oracle(cfg);
     let rs = wavpack_rs::encode_with(samples, cfg).unwrap_or_else(|e| panic!("{label}: wavpack-rs encode failed: {e}"));
     // 1) libwavpack decodes our stream to exactly the input, without errors
     let o = oracle_decode(&rs, None, 0).unwrap_or_else(|e| panic!("{label}: libwavpack can't open our stream: {e}"));

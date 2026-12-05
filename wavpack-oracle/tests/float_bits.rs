@@ -15,6 +15,7 @@ fn roundtrip(vals: &[u32], ch: u32, mode: Mode, label: &str) {
     let s: Vec<i32> = vals.iter().map(|&v| v as i32).collect();
     let mut cfg = EncodeConfig::new(ch, 32, 4, true, 48000, mode);
     cfg.block_samples = None;
+    cfg.log2_portable = wavpack_oracle::log2_portable();
     let rs = wavpack_rs::encode_with(&s, &cfg).unwrap();
     let (d, _) = wavpack_rs::decode(&rs).unwrap();
     assert!(first_mismatch(&d, &s).is_none(), "{label}: wavpack-rs float roundtrip not bit-exact");
@@ -61,7 +62,7 @@ fn float_every_exponent_and_edges() {
     }
     roundtrip(&sp, 2, Mode::Default, "specials only");
     // denormals only / zeros of both signs only / NaN payload only
-    let den: Vec<u32> = (0..10000).map(|_| (rng.next_u32() & 0x807f_ffff)).collect();
+    let den: Vec<u32> = (0..10000).map(|_| rng.next_u32() & 0x807f_ffff).collect();
     roundtrip(&den, 1, Mode::Default, "denormals");
     let z: Vec<u32> = (0..10000).map(|_| rng.next_u32() & 0x8000_0000).collect();
     roundtrip(&z, 1, Mode::Default, "+/-0");

@@ -120,6 +120,33 @@ pub struct EncodeConfig {
     /// an `ID_ALT_EXTENSION` sub-block like `WavpackSetFileInformation()` does (only if
     /// shorter than 8 bytes, as in libwavpack). `None` = not stored.
     pub file_extension: Option<String>,
+    /// Reproduce libwavpack's portable C build instead of its x86-64 assembly build
+    /// (default `false`: the x86-64 assembly).
+    ///
+    /// libwavpack has two versions of `log2buffer()`, which the filter search of the extra
+    /// modes (and the first-block filter choice) uses to rank candidate filters: the x86-64
+    /// assembly (`log2buffer_x64`, in every standard x86-64 build) checks the per-sample
+    /// limit on every non-zero value, the portable C code (aarch64, Apple Silicon, other
+    /// CPUs, or x86-64 with `--disable-asm`) only on values of 256 and above. For blocks
+    /// whose samples have at most 4 significant bits the two can pick different (equally
+    /// valid) filters, so the streams differ in those blocks; everywhere else they are the
+    /// same. Both decode to the same samples, with any decoder.
+    ///
+    /// wavpack-rs produces the x86-64 assembly build's bytes on every CPU. Set this to get
+    /// the portable build's bytes instead, for example to compare byte for byte with a
+    /// libwavpack built without the assembly. It does not change the speed of the encoder.
+    ///
+    /// ```
+    /// use wavpack_rs::{EncodeConfig, Mode};
+    ///
+    /// let mut cfg = EncodeConfig::new(1, 16, 2, false, 44_100, Mode::High);
+    /// cfg.extra = 3;
+    /// cfg.log2_portable = true;
+    /// let quiet: Vec<i32> = (0..20_000).map(|i| [0, 1, -2, 3, -1, 2][i % 6]).collect();
+    /// let wv = wavpack_rs::encode_with(&quiet, &cfg).unwrap();
+    /// assert_eq!(wavpack_rs::decode(&wv).unwrap().0, quiet);
+    /// ```
+    pub log2_portable: bool,
 }
 
 impl EncodeConfig {
@@ -158,6 +185,7 @@ impl EncodeConfig {
             float_norm_exp: if float { 127 } else { 0 },
             file_format: 0,
             file_extension: None,
+            log2_portable: false,
         }
     }
 
@@ -778,6 +806,7 @@ fn prepare(cfg: &EncodeConfig, total_samples: i64, out: &mut Vec<u8>) -> Result<
         pending_metadata: Vec::new(),
         dsd_multiplier,
         ave_block_samples: block_samples,
+        log2_portable: cfg.log2_portable,
     };
 
     // WavpackSetFileInformation() and WavpackAddWrapper() (header) come before

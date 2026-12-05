@@ -34,6 +34,7 @@ fn large_wrappers_byte_identical() {
         for (ti, &t) in trailers.iter().enumerate() {
             let (ff, ext) = formats[(hi + ti) % formats.len()];
             let mut cfg = EncodeConfig::new(2, 16, 2, false, 44_100, Mode::Default);
+            cfg.log2_portable = wavpack_oracle::log2_portable();
             cfg.file_format = ff;
             cfg.file_extension = ext.map(str::to_string);
             let header = bytes(h, h as u64 * 7 + 1);

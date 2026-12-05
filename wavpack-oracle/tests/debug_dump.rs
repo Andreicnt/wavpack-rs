@@ -47,6 +47,7 @@ fn dump_case() {
     let s = generate(Signal::Sine, fmt, ch, 6000, 48000, 77);
     let mut cfg = EncodeConfig::new(ch, 16, 2, false, 48000, Mode::Default);
     cfg.extra = x;
+    cfg.log2_portable = wavpack_oracle::log2_portable();
     let rs = wavpack_rs::encode_with(&s, &cfg).unwrap();
     let (c, _) = oracle_encode(&s, &cfg).unwrap();
     dump("rs", &rs);
@@ -65,6 +66,7 @@ fn dump_channel_from_file() {
     let mono: Vec<i32> = d.iter().skip(ch).step_by(n).copied().collect();
     let mut cfg = EncodeConfig::new(1, info.bits_per_sample, info.bytes_per_sample, info.float, info.sample_rate, Mode::High);
     cfg.extra = x;
+    cfg.log2_portable = wavpack_oracle::log2_portable();
     let rs = wavpack_rs::encode_with(&mono, &cfg).unwrap();
     let (c, _) = oracle_encode(&mono, &cfg).unwrap();
     eprintln!("identical={} vals={:?}", rs == c, mono.iter().take(20).collect::<Vec<_>>());

@@ -37,7 +37,8 @@
 //!
 //! Byte-identity quirks kept from the C code: the unsigned division in the mono delta-0
 //! weight (see `decorr_mono_buffer()`), and `log2buffer()`'s limit check as in the x86-64
-//! assembly (see `utils::log2buffer`).
+//! assembly (see `utils::log2buffer`), or as in the portable C code with
+//! `EncodeConfig::log2_portable` (see `log_limit()`).
 
 use crate::decorr::{mono_step, stereo_step, store, Regs, Ring};
 use crate::pack::{PackCtx, PackStream};
@@ -46,6 +47,33 @@ use crate::words::{nosend_word, scan_word};
 
 /// Upper bound of `log_limit` (a per-sample log2 of 27 bits in 8.8 format).
 const LOG_LIMIT: i32 = 6912;
+
+/// Smallest log2 (8.8 format) of a value that the portable C `log2buffer()` checks against
+/// its limit: the C code checks only values >= 256 (after rounding), whose logs are >= 9 << 8;
+/// every smaller value has a log <= 0x8ff.
+const PORTABLE_MIN_LOG_LIMIT: i32 = 9 << 8;
+
+/// The per-sample limit of the filter search's `log2buffer()` calls:
+/// `(magnitude bits + 4) * 256`, at most [`LOG_LIMIT`], as in extra1.c / extra2.c.
+///
+/// `utils::log2buffer()` checks the limit on every non-zero value, as libwavpack's x86-64
+/// assembly does. With [`crate::EncodeConfig::log2_portable`] the limit is raised to at
+/// least `9 << 8`, which reproduces the portable C version exactly: for limits up to
+/// `9 << 8` both then return "over the limit" exactly when some value is >= 256 (logs of
+/// smaller values are below `9 << 8`, those of larger values are at least that), and for
+/// larger limits the two never differ. So only blocks of at most 4 magnitude bits (limit
+/// <= `8 << 8`) are affected, and `log2buffer()` itself stays the same.
+#[inline]
+fn log_limit(ps: &PackStream, ctx: &PackCtx) -> i32 {
+    let mut log_limit = (((ps.flags & MAG_MASK) >> MAG_LSB) as i32 + 4) * 256;
+    if log_limit > LOG_LIMIT {
+        log_limit = LOG_LIMIT;
+    }
+    if ctx.log2_portable && log_limit < PORTABLE_MIN_LOG_LIMIT {
+        log_limit = PORTABLE_MIN_LOG_LIMIT;
+    }
+    log_limit
+}
 
 const EXTRA_TRY_DELTAS: u32 = 8;
 const EXTRA_ADJUST_DELTAS: u32 = 16;
@@ -458,10 +486,7 @@ fn sort_mono(ps: &mut PackStream, info: &mut ExtraInfo) {
 /// Port of extra1.c: analyze_mono().
 fn analyze_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &[i32], best_buffer: &mut [i32]) {
     let n = ps.block_samples as usize;
-    let mut log_limit = (((ps.flags & MAG_MASK) >> MAG_LSB) as i32 + 4) * 256;
-    if log_limit > LOG_LIMIT {
-        log_limit = LOG_LIMIT;
-    }
+    let log_limit = log_limit(ps, ctx);
 
     ps.extra_flags = if ctx.config_flags & (CONFIG_HIGH_FLAG | CONFIG_VERY_HIGH_FLAG) != 0 {
         XTABLE[(ctx.xmode - 4) as usize]
@@ -579,10 +604,7 @@ pub fn execute_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], mut
         return;
     }
 
-    let mut log_limit = (((ps.flags & MAG_MASK) >> MAG_LSB) as i32 + 4) * 256;
-    if log_limit > LOG_LIMIT {
-        log_limit = LOG_LIMIT;
-    }
+    let log_limit = log_limit(ps, ctx);
 
     // (assigned at the start of every trial below, before any use)
     let mut save_decorr_passes: [DecorrPass; MAX_NTERMS];
@@ -1209,10 +1231,7 @@ fn sort_stereo(ps: &mut PackStream, info: &mut ExtraInfo) {
 /// Port of extra2.c: analyze_stereo().
 fn analyze_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &[i32], best_buffer: &mut [i32]) {
     let n = ps.block_samples as usize;
-    let mut log_limit = (((ps.flags & MAG_MASK) >> MAG_LSB) as i32 + 4) * 256;
-    if log_limit > LOG_LIMIT {
-        log_limit = LOG_LIMIT;
-    }
+    let log_limit = log_limit(ps, ctx);
 
     ps.extra_flags = if ctx.config_flags & (CONFIG_HIGH_FLAG | CONFIG_VERY_HIGH_FLAG) != 0 {
         XTABLE[(ctx.xmode - 4) as usize]
@@ -1343,10 +1362,7 @@ pub fn execute_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], m
         return;
     }
 
-    let mut log_limit = (((ps.flags & MAG_MASK) >> MAG_LSB) as i32 + 4) * 256;
-    if log_limit > LOG_LIMIT {
-        log_limit = LOG_LIMIT;
-    }
+    let log_limit = log_limit(ps, ctx);
 
     let (mut force_js, mut force_ts) = (false, false);
     if ctx.config_flags & CONFIG_JOINT_OVERRIDE != 0 {
@@ -1511,3 +1527,56 @@ pub fn execute_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], m
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::PORTABLE_MIN_LOG_LIMIT;
+    use crate::utils::{log2buffer, wp_log2};
+
+    /// libwavpack's portable C `log2buffer()` (entropy_utils.c): the per-value log is
+    /// `wp_log2(|value|)`, and the limit is checked only for values >= 256 after rounding.
+    fn log2buffer_portable_c(samples: &[i32], limit: i32) -> u32 {
+        let mut result: u32 = 0;
+        for &s in samples {
+            let abs = s.wrapping_abs() as u32;
+            let log = wp_log2(abs);
+            result = result.wrapping_add(log as u32);
+            if abs.wrapping_add(abs >> 9) >= 256 && limit != 0 && log >= limit {
+                return u32::MAX;
+            }
+        }
+        result
+    }
+
+    /// Raising the limit to at least 9 << 8 turns the x86-64 assembly behaviour into the
+    /// portable C behaviour, for every limit the filter search uses ((0..=27 + 4) * 256,
+    /// capped) and for value sets around the 256 boundary.
+    #[test]
+    fn raised_limit_reproduces_portable_log2buffer() {
+        let mut x: u64 = 0x1234_5678;
+        let mut next = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as u32
+        };
+        let mut differing = 0;
+        for round in 0..20_000 {
+            let n = 1 + (next() % 64) as usize;
+            let span = [4u32, 64, 255, 256, 300, 1 << 12, 1 << 20, u32::MAX][round % 8];
+            let v: Vec<i32> = (0..n)
+                .map(|_| {
+                    let m = if span == u32::MAX { next() } else { next() % (span + 1) };
+                    let m = m as i32;
+                    if next() & 1 == 0 { m } else { m.wrapping_neg() }
+                })
+                .collect();
+            for mag in 0..=27 {
+                let limit = ((mag + 4) * 256).min(super::LOG_LIMIT);
+                let c = log2buffer_portable_c(&v, limit);
+                assert_eq!(log2buffer(&v, limit.max(PORTABLE_MIN_LOG_LIMIT)), c, "{v:?} limit {limit}");
+                differing += (log2buffer(&v, limit) != c) as u32;
+            }
+        }
+        // (and the unraised limit, the assembly behaviour, does differ for small blocks)
+        assert!(differing > 0);
+    }
+}

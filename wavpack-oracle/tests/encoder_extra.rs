@@ -21,6 +21,7 @@ fn encode_extra_modes() {
                         let s = generate(sig, fmt, ch, frames, 48000, 77);
                         let mut cfg = EncodeConfig::new(ch, fmt.bits, fmt.bytes, fmt.float, 48000, mode);
                         cfg.extra = extra;
+                        cfg.log2_portable = wavpack_oracle::log2_portable();
                         let label = format!("{} ch={ch} {sig:?} {mode:?} x{extra}", fmt.name());
                         let rs = wavpack_rs::encode_with(&s, &cfg).unwrap();
                         let o = oracle_decode(&rs, None, 0).unwrap();

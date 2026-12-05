@@ -12,10 +12,20 @@
 //! and runs libwavpack over in-memory buffers through a `WavpackStreamReader64` /
 //! block-output callback shim. The differential tests in `tests/` and the `wvbench`
 //! benchmark are built on these two functions. `build.rs` links the system `libwavpack`.
+//!
+//! # Which libwavpack build
+//!
+//! libwavpack has an x86-64 assembly version of `log2buffer()` and a portable C version,
+//! which can choose different (equally valid) filters for blocks with at most 4
+//! significant bits (see `wavpack_rs::EncodeConfig::log2_portable`). [`lib_build()`]
+//! finds out at run time which one the linked library uses, and [`for_oracle()`] sets
+//! `log2_portable` to match, so that the tests can demand byte-identical streams from
+//! either build.
 
 #![allow(non_camel_case_types, non_snake_case)]
 
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::sync::OnceLock;
 use wavpack_rs::{EncodeConfig, Mode};
 
 #[repr(C)]
@@ -411,4 +421,146 @@ pub fn oracle_encode(samples: &[i32], cfg: &EncodeConfig) -> Result<(Vec<u8>, Ve
 pub fn oracle_encode_simple(samples: &[i32], channels: u32, bits: u32, bytes: u32, float: bool, rate: u32, mode: Mode) -> Vec<u8> {
     let cfg = EncodeConfig::new(channels, bits, bytes, float, rate, mode);
     oracle_encode(samples, &cfg).expect("oracle encode").0
+}
+
+/// Which `log2buffer()` the linked libwavpack uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibBuild {
+    /// The x86-64 assembly (`log2buffer_x64`): upstream's default build on x86-64.
+    X86_64Asm,
+    /// The portable C code: aarch64, Apple Silicon, other CPUs, x86-64 with `--disable-asm`.
+    PortableC,
+}
+
+impl LibBuild {
+    /// Short description for test output.
+    pub fn describe(self) -> &'static str {
+        match self {
+            LibBuild::X86_64Asm => "x86-64 assembly build",
+            LibBuild::PortableC => "portable C build (no x86-64 assembly)",
+        }
+    }
+}
+
+/// What build.rs found in the static library: "yes" (it defines `log2buffer_x64`), "no",
+/// or "unknown" (system library).
+pub const BUILD_TIME_ASM: &str = env!("WAVPACK_ORACLE_LIB_ASM");
+
+/// The probe of [`lib_build()`]: mono, 2 significant bits in 32-bit samples, 4676 zeros
+/// followed by 1433 samples of -1 (found by `fuzz_property`), high mode. The two
+/// `log2buffer()` versions choose different filters for it.
+fn probe() -> (Vec<i32>, EncodeConfig) {
+    let mut s = vec![0i32; 4676];
+    s.resize(4676 + 1433, -1 << 30);
+    (s, EncodeConfig::new(1, 2, 4, false, 44_100, Mode::High))
+}
+
+/// Which `log2buffer()` the linked libwavpack uses, determined once at run time: libwavpack
+/// encodes a probe signal, and its stream must equal wavpack-rs's stream for one of the
+/// two settings of `log2_portable` (which give different streams for the probe). When
+/// build.rs could tell from the static library whether it defines `log2buffer_x64`, both
+/// answers must agree.
+///
+/// # Panics
+///
+/// If libwavpack's stream matches neither, or contradicts what build.rs found.
+pub fn lib_build() -> LibBuild {
+    static BUILD: OnceLock<LibBuild> = OnceLock::new();
+    *BUILD.get_or_init(|| {
+        let (s, mut cfg) = probe();
+        let c = oracle_encode(&s, &cfg).expect("oracle encode (build probe)").0;
+        let asm = wavpack_rs::encode_with(&s, &cfg).expect("encode (build probe)");
+        cfg.log2_portable = true;
+        let portable = wavpack_rs::encode_with(&s, &cfg).expect("encode (build probe)");
+        assert!(asm != portable, "build probe: both log2buffer() versions give the same stream");
+        let found = if c == asm {
+            LibBuild::X86_64Asm
+        } else if c == portable {
+            LibBuild::PortableC
+        } else {
+            panic!("build probe: libwavpack's stream matches neither log2buffer() version (not libwavpack 5.8.1?)");
+        };
+        let expected = match BUILD_TIME_ASM {
+            "yes" => Some(LibBuild::X86_64Asm),
+            "no" => Some(LibBuild::PortableC),
+            _ => None,
+        };
+        if let Some(e) = expected {
+            assert_eq!(found, e, "build probe contradicts the static library's symbols (log2buffer_x64 defined: {BUILD_TIME_ASM})");
+        }
+        found
+    })
+}
+
+/// `true` if the linked libwavpack is the portable C build (see [`lib_build()`]).
+pub fn log2_portable() -> bool {
+    lib_build() == LibBuild::PortableC
+}
+
+/// `cfg` with `log2_portable` set to match the linked libwavpack, so that wavpack-rs's
+/// stream must be byte-identical to [`oracle_encode()`]'s.
+pub fn for_oracle(cfg: &EncodeConfig) -> EncodeConfig {
+    let mut c = cfg.clone();
+    c.log2_portable = log2_portable();
+    c
+}
+
+/// Where two streams first differ: the block (counting every block of the stream), its
+/// byte offset, and the magnitude field of its header in each stream (`MAG` of the flags:
+/// the number of significant bits of the block's largest sample; `None` where that stream
+/// has no such block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockDiff {
+    pub block: usize,
+    pub offset: usize,
+    pub mag_a: Option<u32>,
+    pub mag_b: Option<u32>,
+}
+
+impl BlockDiff {
+    /// The larger magnitude of the two versions of the block (`None` if a stream ended).
+    pub fn max_significant_bits(&self) -> Option<u32> {
+        Some(self.mag_a?.max(self.mag_b?))
+    }
+}
+
+/// The blocks of a stream as (offset, bytes); stops at anything that is not a whole block.
+pub fn blocks(s: &[u8]) -> Vec<(usize, &[u8])> {
+    let mut v = Vec::new();
+    let mut pos = 0;
+    while pos + 32 <= s.len() && &s[pos..pos + 4] == b"wvpk" {
+        let end = pos + u32::from_le_bytes(s[pos + 4..pos + 8].try_into().unwrap()) as usize + 8;
+        if end > s.len() {
+            break;
+        }
+        v.push((pos, &s[pos..end]));
+        pos = end;
+    }
+    v
+}
+
+fn block_mag(b: &[u8]) -> u32 {
+    (u32::from_le_bytes(b[24..28].try_into().unwrap()) >> 18) & 0x1f
+}
+
+/// Where two streams first differ, block by block (`None` if they are identical).
+pub fn first_block_difference(a: &[u8], b: &[u8]) -> Option<BlockDiff> {
+    if a == b {
+        return None;
+    }
+    let (ba, bb) = (blocks(a), blocks(b));
+    let mut i = 0;
+    loop {
+        match (ba.get(i), bb.get(i)) {
+            (Some(x), Some(y)) if x.1 == y.1 => i += 1,
+            (x, y) => {
+                return Some(BlockDiff {
+                    block: i,
+                    offset: x.or(y).map(|b| b.0).unwrap_or(a.len().min(b.len())),
+                    mag_a: x.map(|b| block_mag(b.1)),
+                    mag_b: y.map(|b| block_mag(b.1)),
+                })
+            }
+        }
+    }
 }

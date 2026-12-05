@@ -251,6 +251,8 @@ pub fn wp_exp2s(log: i32) -> i32 {
 /// version (`log2buffer_x64`, used by the standard x86-64 builds). The portable C version
 /// only checks samples >= 256, which differs when a block's magnitude is <= 4 bits (both
 /// produce valid streams; this choice keeps output byte-identical to x86-64 libwavpack).
+/// The portable behaviour is obtained by raising the limit instead (`extra::log_limit`,
+/// `EncodeConfig::log2_portable`).
 pub fn log2buffer(samples: &[i32], limit: i32) -> u32 {
     let mut result: u32 = 0;
     for &s in samples {

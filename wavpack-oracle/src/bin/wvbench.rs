@@ -82,7 +82,9 @@ fn main() {
         let s = material(ch, frames, rate as f64, bits, float);
         let pcm_mb = (frames * ch * bytes as usize) as f64 / 1e6;
         for mode in [Mode::Default, Mode::High] {
-            let cfg = EncodeConfig::new(ch as u32, bits, bytes, float, rate, mode);
+            // (log2_portable only matters for blocks of <= 4 significant bits and does not
+            // change the speed; it keeps the "identical" column meaningful on any build)
+            let cfg = wavpack_oracle::for_oracle(&EncodeConfig::new(ch as u32, bits, bytes, float, rate, mode));
             let mut rs_out = Vec::new();
             let mut c_out = Vec::new();
             let (t_enc_rs, size, t_enc_c);

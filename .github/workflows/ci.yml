@@ -57,7 +57,10 @@ jobs:
         run: echo "WAVPACK_RS_NO_SIMD=1" >> "$GITHUB_ENV"
 
       # The whole differential suite (incl. doctests, CLI interop, wvcrosscheck's
-      # integration test over hand-made WAV/RF64/W64/DSF/DSDIFF files).
+      # integration test over hand-made WAV/RF64/W64/DSF/DSDIFF files). The oracle and
+      # wvcrosscheck detect at run time whether libwavpack is the x86-64 assembly build or
+      # the portable C build (aarch64, Apple Silicon) and set wavpack-rs's log2_portable to
+      # match, so byte identity is required on every runner.
       - name: cargo test --release
         run: cargo test --release
 

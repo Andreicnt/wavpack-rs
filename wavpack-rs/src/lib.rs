@@ -18,8 +18,9 @@
 //! * hybrid (lossy) mode, optionally with a correction (`.wvc`) stream that restores the
 //!   original losslessly.
 //!
-//! The encoder output is **byte-identical** to libwavpack 5.8.1 (as built for x86-64) for
-//! the same samples and settings, and the decoder returns exactly what libwavpack returns.
+//! The encoder output is **byte-identical** to libwavpack 5.8.1 (as built for x86-64, or
+//! as built from its portable C code with [`EncodeConfig::log2_portable`]) for the same
+//! samples and settings, and the decoder returns exactly what libwavpack returns.
 //! Both are checked by a differential test suite that links the C library as an oracle
 //! (the `wavpack-oracle` crate in the source repository); see the README.
 //!

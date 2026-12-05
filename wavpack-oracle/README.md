@@ -37,9 +37,17 @@ cmake -S WavPack-5.8.1 -B wavpack-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARE
 cmake --build wavpack-build && sudo cmake --install wavpack-build && sudo ldconfig
 ```
 
-The byte-identity reference is libwavpack **as built for x86-64** (with its assembly):
-a build without the assembly makes different, equally valid, choices for blocks whose
-samples have at most 4 significant bits (see the wavpack-rs README).
+libwavpack's x86-64 assembly build and its portable C build (aarch64, Apple Silicon, x86-64
+with `--disable-asm`) make different, equally valid, choices for blocks whose samples have
+at most 4 significant bits (`log2buffer()`, see the wavpack-rs README). The oracle finds out
+at run time which build it is linked with (`wavpack_oracle::lib_build()`: libwavpack
+encodes a probe signal on which the two differ; for a static library, build.rs also looks
+for `log2buffer_x64` in it and both answers must agree), and the tests encode with
+`EncodeConfig::log2_portable` set to match (`wavpack_oracle::for_oracle()`), so every
+comparison demands byte identity with either build. `fuzz_property` also encodes every case
+with the *other* setting: that stream must decode losslessly through both decoders and may
+differ from libwavpack's only from a block with at most 4 significant bits on (counted and
+printed as benign).
 
 ## Running
 
@@ -80,7 +88,7 @@ set.
 | `float_bits.rs` | float32 bit patterns, including NaN payloads, denormals and -0.0 |
 | `fuzz_property.rs` | random configurations; corrupted streams (no panic, never different audio) |
 | `cli_interop.rs` | interop with the `wavpack` / `wvunpack` command-line tools (skipped if not installed) |
-| `golden_vs_c.rs` | the golden hashes of `wavpack-rs/tests/golden.rs` are libwavpack's output |
+| `golden_vs_c.rs` | the golden cases of `wavpack-rs/tests/golden.rs` are byte-identical to libwavpack (with `log2_portable` matching the build) |
 | `stream_wrapper.rs` | large wrapper headers/trailers split exactly like libwavpack; `StreamEncoder` / `StreamDecoder` equal the whole-stream API |
 | `debug_dump.rs` | (ignored by default) block metadata dump for debugging differences |
 

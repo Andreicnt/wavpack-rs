@@ -30,6 +30,7 @@ impl Counts {
 }
 
 fn check(s: &[i32], cfg: &EncodeConfig, label: &str, cnt: &mut Counts) {
+    let cfg = &wavpack_oracle::for_oracle(cfg);
     let wvc_on = cfg.hybrid.as_ref().unwrap().create_wvc;
     let enc = wavpack_rs::encode_full(s, cfg).unwrap_or_else(|e| panic!("{label}: encode {e}"));
     let (cwv, cwvc) = oracle_encode(s, cfg).unwrap_or_else(|e| panic!("{label}: oracle encode {e}"));
