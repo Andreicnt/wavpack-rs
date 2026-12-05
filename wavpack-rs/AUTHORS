@@ -1,0 +1,10 @@
+wavpack-rs authors
+==================
+
+David Bryant (and Conifer Software)
+    Original WavPack codec and libwavpack (C), of which wavpack-rs is a port.
+    https://www.wavpack.com
+
+Andrei Constantinescu
+Claude (Anthropic)
+    Rust port and further development.

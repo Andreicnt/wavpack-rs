@@ -1,0 +1,238 @@
+# wvcrosscheck
+
+Proves, on real audio files, that [wavpack-rs](../wavpack-rs) (pure Rust) and libwavpack
+5.8.1 (the C reference) agree.
+
+For every audio file under the given paths and every requested mode it
+
+1. splits the file the way the `wavpack` command-line program does: the **header** (every
+   byte before the samples), the **audio** (whole sample frames) and the **trailer** (every
+   byte after them: the data chunk's pad byte, chunks after the data, trailing garbage);
+2. encodes it with wavpack-rs (`StreamEncoder`) into `.wv(R)` and with libwavpack (same
+   configuration: block size, flags, channel mask, file format and extension, header and
+   trailer stored as wrapper metadata) into `.wv(C)`;
+3. compares `.wv(R)` and `.wv(C)` block by block;
+4. decodes `.wv(R)` with wavpack-rs and with libwavpack, and `.wv(C)` with both, and
+   rebuilds the whole file from each (wrapper header from the stream + decoded audio +
+   wrapper trailer from the stream). Each rebuilt file must have the original's SHA-256.
+
+Everything is streamed: memory stays bounded whatever the file size (50 MB peak for a
+4.4 GB RF64 file; plus a few copies of the header and trailer per file in progress, so
+about 200 MB with two threads on files with a 20 MB `axml`), and the source is only read
+(opened read-only, with
+`O_NOATIME` on Linux when permitted; nothing is ever written next to it).
+
+Formats: RIFF/WAVE and BWF (`.wav`, `.bwf`), RF64 and BW64 (`ds64`, > 4 GB), Sony Wave64
+(`.w64`), DSF and DSDIFF (`.dsf`, `.dff`; DSD), plus any file whose first bytes are one of
+these containers. 8/16/24/32-bit integer PCM (including `WAVE_FORMAT_EXTENSIBLE` with fewer
+valid bits) and 32-bit float. `bext`, `iXML`, `axml` (ADM), `chna`, `dbmd`, `cue `,
+`LIST`, `JUNK`, unknown chunks, odd sizes and garbage are carried verbatim. `.wv` files are
+listed in the report but not checked. Compressed formats in WAV (MP3, ADPCM, ...), 64-bit
+float, DST-compressed DSDIFF and broken headers are reported as *unsupported* with the
+reason; they never stop the run.
+
+## The rule: FATAL vs benign
+
+* **FATAL**: a rebuilt file differs from the original (any of the 4 paths, any mode). The
+  report gives the path (`wv(R) -> Rust`, `wv(R) -> C`, `wv(C) -> Rust`, `wv(C) -> C`), the
+  mode, the first differing byte offset and whether it is in the header, the audio (frame
+  number) or the trailer. **The FATAL count must be 0.** The exit status is 1 if it is not.
+* **Stream difference**: `.wv(R)` and `.wv(C)` differ but every rebuilt file is exact. The
+  report gives the first differing block, its first frame and the largest number of
+  significant bits of the samples in it.
+  * *benign*: libwavpack is a portable-C build (no x86-64 assembly: aarch64 Linux, Apple
+    Silicon, or an x86-64 build without asm) and that block has at most 4 significant bits.
+    libwavpack's portable `log2buffer()` applies its limit only to values >= 256, its x86-64
+    assembly to every value; wavpack-rs follows the assembly, so the two can choose
+    different (equally valid) filters for very quiet blocks, in the extra modes (`-xN`) of
+    mono streams. On an x86-64 assembly build there must be no stream difference at all.
+  * *unexplained*: anything else. Not fatal (the audio is safe), but report it.
+* **Limit** (not fatal): the header is larger than a WavPack stream can carry. libwavpack's
+  reader accepts at most 17 metadata-only blocks (of 1 MB) before the first audio block and
+  keeps at most 16 MiB of wrapper data; wavpack-rs mirrors the 17-block rule. A header above
+  about 16 MB (for example an ADM `axml` chunk of 20 MB placed *before* the audio) can be
+  encoded but not decoded by either library; the `wavpack` CLI refuses such files (it
+  rejects header chunks above 4 MB). The encoders are still compared byte for byte.
+  An `axml` chunk *after* the audio is part of the trailer, which has no such limit.
+
+## Building
+
+The program needs libwavpack. Two ways:
+
+**Static, from source (recommended; nothing to install on the target machine).** Point
+`WAVPACK_SRC` at an unpacked libwavpack 5.8.1 source tree (the release tarball
+<https://github.com/dbry/WavPack/releases/download/5.8.1/wavpack-5.8.1.tar.xz>, or a git
+checkout of the tag). `build.rs` compiles it with the system C compiler and links it into
+the binary, with the same files and defines as upstream's default build: on x86-64 the
+assembly files `pack_x64.S` / `unpack_x64.S` (`OPT_ASM_X64`), on other CPUs the portable C
+code. (`WAVPACK_NO_ASM=1` leaves the assembly out, for testing the portable code on x86-64.)
+
+```sh
+curl -LO https://github.com/dbry/WavPack/releases/download/5.8.1/wavpack-5.8.1.tar.xz
+tar xf wavpack-5.8.1.tar.xz
+WAVPACK_SRC=$PWD/wavpack-5.8.1 cargo build --release -p wvcrosscheck
+ldd target/release/wvcrosscheck          # no libwavpack in the list
+target/release/wvcrosscheck --version    # libwavpack: 5.8.1 (static, ...), x86-64 asm: yes
+```
+
+This works the same on x86-64 Linux, aarch64 Linux (e.g. NVIDIA DGX Spark) and macOS.
+
+**System library (dynamic).** Without `WAVPACK_SRC` the installed libwavpack is found with
+`pkg-config` (Homebrew's `/opt/homebrew/lib` and `/usr/local/lib` are tried too):
+
+```sh
+sudo apt install libwavpack-dev        # Debian / Ubuntu (check: pkg-config --modversion wavpack)
+brew install wavpack pkg-config        # macOS
+cargo build --release -p wvcrosscheck
+```
+
+A system library does not say whether it was built with the x86-64 assembly; the report
+then shows `unknown` (and stream differences cannot be classified as benign on x86-64).
+
+**Prebuilt binaries.** Every release of the repository (tags `v*`) has
+`wvcrosscheck-<tag>-<target>.tar.gz` for `linux-x86_64` (glibc 2.35 or newer, e.g. Ubuntu
+22.04 to 26.04), `linux-aarch64` and `macos-arm64`, with libwavpack 5.8.1 linked statically,
+plus `SHA256SUMS`. For machines without internet, download on a connected machine and copy:
+
+```sh
+gh release download v0.1.0 -R Andreicnt/wavpack-rs -p 'wvcrosscheck-*-linux-aarch64.tar.gz' -p SHA256SUMS
+# or: curl -LO https://github.com/Andreicnt/wavpack-rs/releases/download/v0.1.0/wvcrosscheck-v0.1.0-linux-aarch64.tar.gz
+sha256sum -c --ignore-missing SHA256SUMS      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+scp wvcrosscheck-v0.1.0-linux-aarch64.tar.gz spark:
+```
+
+On macOS, a binary copied from elsewhere may need `xattr -d com.apple.quarantine wvcrosscheck`.
+
+## Usage
+
+```
+wvcrosscheck [--modes default,high] [--extra-sample N] [--threads N] [--nice]
+             --tmp DIR --report FILE.json --summary FILE.md
+             [--max-files N] [--max-gb N] [--sample-per-dir N]
+             [--include-glob G] [--exclude-glob G] [--resume] [--all-decodes] PATH...
+```
+
+| option | meaning |
+|---|---|
+| `--modes` | comma-separated: `fast`, `default`, `high`, `very-high`, each optionally with an extra level, e.g. `high-x4` (the `wavpack` switches `-f`, -, `-h`, `-hh`, `-xN`). Default `default,high`. |
+| `--extra-sample N` | additionally run `default-x4` on N files spread evenly over the list (the extra modes are slow) |
+| `--threads N` | files checked in parallel (default 2). Each file uses one thread, so the speeds in the report are single-thread speeds. |
+| `--nice` | lowest CPU priority; on Linux also the idle I/O class (`ioprio_set`), so a production server is not slowed down |
+| `--tmp DIR` | where the temporary `.wv` files go (required). They are unlinked as soon as they are created, so nothing is left behind even after Ctrl-C, a panic or `kill -9`. Before each file the free space is checked: two `.wv` of one mode at a time, at most 2 x the file size (in practice about 1.4 x). |
+| `--report FILE.json` | the per-file report (required); written as files finish |
+| `--summary FILE.md` | the Markdown summary (required); rewritten every 30 s and at the end |
+| `--max-files N`, `--max-gb N` | stop after that many files / gigabytes |
+| `--sample-per-dir N` | at most N files from each directory (a quick survey of a big archive) |
+| `--include-glob G`, `--exclude-glob G` | filter paths (`*` and `?` within a path component, `**` across; a pattern without `/` matches the file name). Repeatable. |
+| `--resume` | keep the records already in `--report` whose path, size and mtime still match, and check only the other files. Stop a long run with Ctrl-C (files in progress are abandoned, not recorded) and continue it later with the same command plus `--resume`. A second Ctrl-C quits at once. |
+| `--all-decodes` | also decode `.wv(C)` when it is byte-identical to `.wv(R)` (by default those two decodes are skipped as they would decode the very same bytes) |
+
+Symbolic links are never followed. Progress (files, GB, FATAL count, ETA) goes to stderr
+every 5 seconds. Exit status: 0 = no FATAL, 1 = FATAL found, 130 = interrupted, 2 = usage.
+
+### Examples
+
+Intel server (x86-64 Linux, run as root over the archive, at low priority; temp space on a
+disk with room for twice the largest file):
+
+```sh
+./wvcrosscheck --nice --threads 2 --modes default,high --extra-sample 20 \
+    --tmp /srv/scratch/wvx --report /root/wvx/nas.json --summary /root/wvx/nas.md \
+    /srv/media/dubbing /srv/media/atmos
+# later, to continue after a stop:
+./wvcrosscheck --nice --threads 2 --modes default,high --extra-sample 20 \
+    --tmp /srv/scratch/wvx --report /root/wvx/nas.json --summary /root/wvx/nas.md --resume \
+    /srv/media/dubbing /srv/media/atmos
+```
+
+Mac mini M1 and DGX Spark (portable-C libwavpack; more threads):
+
+```sh
+./wvcrosscheck --threads 6  --modes default,high,fast,very-high --extra-sample 50 \
+    --tmp /tmp/wvx --report m1.json --summary m1.md ~/corpus
+./wvcrosscheck --threads 16 --modes default,high,fast,very-high --extra-sample 50 \
+    --tmp /scratch/wvx --report spark.json --summary spark.md /data/corpus
+```
+
+Run the same files with `WAVPACK_RS_NO_SIMD=1` to check the scalar code paths too.
+
+## The report
+
+`FILE.json` is `{"tool", "version", "environment", "files": [...]}` with one record per
+file, each on its own line (so the file stays valid JSON while it grows, and a report cut
+short still yields every complete record). A record has:
+
+* `path`, `size`, `mtime_ns`, `status`: `ok`, `fatal`, `limit`, `unsupported` (with
+  `unsupported`: the reason), `error` (with `error`: I/O errors, not enough temp space),
+  `skipped-wv`;
+* the file: `container`, `codec`, `format_tag`, `channels`, `channel_mask`, `bits`,
+  `bytes_per_sample`, `float`, `dsd`, `rate`, `frames`, `duration_s`, `header_bytes`,
+  `audio_bytes`, `trailer_bytes`, `adm` (an `axml` or `chna` chunk), `chunks` (id, offset,
+  size of every chunk found, including those after the audio), `notes` (truncated data,
+  partial frames, ...), `sha256`, `elapsed_s`;
+* `modes`: per mode `wv_rust_bytes`, `wv_c_bytes`, `ratio_rust` / `ratio_c` (`.wv` size /
+  original file size), `streams_identical`, `stream_diff` (block, byte offset, frame,
+  `max_significant_bits`, `class`: benign / unexplained), `encode` (seconds and MB/s of
+  audio for Rust and C), `decodes` (per path: `ok`, `sha256`, `rebuilt_bytes`, seconds, MB/s,
+  and on failure `first_diff_offset`, `first_diff_region`, `error`, `limit`),
+  `leading_metadata_blocks`, `fatal`.
+
+`FILE.md` has the environment (CPU, cores, SIMD in use, OS, rustc, libwavpack version and
+whether it has the x86-64 assembly), the FATAL count and list, the stream differences
+(benign / unexplained), the limits, the unsupported files, totals by container, channel
+count, bit depth, sample rate, ADM and DSD, compression ratios and speeds (Rust vs C;
+median, p10, p90), the slowest and the largest files, and the peak memory of the run.
+
+Speeds count the time spent inside the codec calls only (MB/s of PCM). The libwavpack
+decoder reads the temporary `.wv` through its reader callbacks, so its time includes those
+(page-cached) reads.
+
+## How the file is stored (and how this differs from the wavpack CLI)
+
+Like the CLI: the header and the trailer are stored as `ID_RIFF_HEADER` /
+`ID_RIFF_TRAILER` (WAV, RF64, BW64) or `ID_ALT_HEADER` / `ID_ALT_TRAILER` (Wave64, DSF,
+DSDIFF, with the file format and extension stored as by `WavpackSetFileInformation()`), the
+channel mask is the one the CLI derives, DSF data is de-blocked and LSB-first bytes are
+bit-reversed, 8-bit samples are converted from unsigned. Deliberate differences, all so
+that every byte of any file comes back:
+
+* the data chunk's pad byte is part of the trailer (the CLI skips it and `wvunpack` writes a
+  zero byte back, which would change a non-zero pad byte);
+* bytes of a partial last frame, and audio beyond a declared data size, are trailer;
+* DSF: the zero padding of the last 4096-byte block is coded as audio (the CLI drops it and
+  `wvunpack` regenerates zeros);
+* `WAVE_FORMAT_EXTENSIBLE` with fewer valid bits whose unused low bits are *not* zero: coded
+  with all container bits (the CLI would lose those bits); noted as `valid_bits_padding`;
+* no limit on header chunk sizes (the CLI rejects chunks above 4 MB and files with more than
+  16 MB of non-audio data), and plain RIFF files above 4 GB are accepted;
+* libwavpack gets the header after `WavpackSetConfiguration64()` (the CLI adds it before;
+  only for headers above 1 MB does that change the first metadata blocks' header fields).
+
+## Tests
+
+* `cargo test --release -p wvcrosscheck`: writes WAV/BWF/RF64/BW64 (incl. 20-in-24-bit
+  with and without zero padding, 8-bit, float, odd chunks), Wave64, DSF (LSB and MSB first,
+  partial last block, ID3 metadata) and DSDIFF (stereo, 5.1, DST) files by hand plus broken
+  ones, runs the binary and checks the report (0 FATAL, statuses, empty temp directory,
+  `--resume`).
+* Before the first release it was also run over a 102-file synthetic corpus (incl. a 20 MB
+  ADM `axml`, RF64/BW64, `bext`/`iXML`/`chna`/`dbmd`, broken files) and a 4.4 GB RF64 file
+  (peak RSS 50 MB): 0 FATAL, 0 stream differences.
+
+The wavpack-rs differential suite itself is in `wavpack-oracle`. For machines without a
+Rust toolchain or libwavpack, each release also has `wavpack-rs-tests-<target>.tar.gz`: all
+test executables of wavpack-rs and wavpack-oracle (libwavpack 5.8.1 linked statically),
+static `wavpack` / `wvunpack` for the command-line interop test, and `run-tests.sh`, which
+runs every executable with the SIMD kernels and with `WAVPACK_RS_NO_SIMD=1` and prints a
+pass/fail summary:
+
+```sh
+tar xzf wavpack-rs-tests-macos-arm64.tar.gz && cd wavpack-rs-tests-macos-arm64 && ./run-tests.sh
+```
+
+The tests read no files at run time (all data is generated or embedded); doctests are not
+part of the bundle.
+
+## Licence
+
+BSD-3-Clause. Copyright (c) 2026 Andrei Constantinescu and Claude (Anthropic).

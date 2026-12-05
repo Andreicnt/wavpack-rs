@@ -1,0 +1,85 @@
+# CI for the wavpack-rs repository (wavpack-rs, wavpack-oracle, wvcrosscheck).
+#
+# Every job runs on real hardware of its architecture:
+#   ubuntu-latest      x86-64 Linux   (SSE4.1 kernels; libwavpack with its x86-64 assembly)
+#   ubuntu-24.04-arm   aarch64 Linux  (NEON kernels; libwavpack portable C)
+#   macos-latest       Apple Silicon  (NEON kernels; libwavpack portable C)
+# each once with the SIMD kernels and once with WAVPACK_RS_NO_SIMD=1 (scalar code paths).
+#
+# Third-party actions are pinned to full commit SHAs (the comment names the release).
+# Rust comes from the rustup that every GitHub-hosted runner has, so no toolchain action
+# is needed.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.simd }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        simd: [simd, scalar]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -V
+
+      # libwavpack 5.8.1 from the release tarball (checksum-pinned), built the way upstream
+      # builds it by default: on x86-64 with pack_x64.S / unpack_x64.S. The script fails on
+      # x86-64 unless nm shows the *_x64 assembly functions defined in libwavpack.a, which
+      # is how we know the byte-identity reference really is the assembly build.
+      # Static library + the wavpack / wvunpack programs (for the CLI interop test).
+      - name: Build libwavpack 5.8.1
+        run: |
+          ci/build-libwavpack.sh "$HOME/wavpack" "$RUNNER_TEMP/wavpack-src"
+          echo "$HOME/wavpack/bin" >> "$GITHUB_PATH"
+          # wavpack-oracle links this static library; wvcrosscheck compiles the same source
+          echo "WAVPACK_STATIC_LIB_DIR=$HOME/wavpack/lib" >> "$GITHUB_ENV"
+          echo "WAVPACK_SRC=$RUNNER_TEMP/wavpack-src/wavpack-5.8.1" >> "$GITHUB_ENV"
+
+      - name: Scalar code paths
+        if: matrix.simd == 'scalar'
+        run: echo "WAVPACK_RS_NO_SIMD=1" >> "$GITHUB_ENV"
+
+      # The whole differential suite (incl. doctests, CLI interop, wvcrosscheck's
+      # integration test over hand-made WAV/RF64/W64/DSF/DSDIFF files).
+      - name: cargo test --release
+        run: cargo test --release
+
+      # Second proof that the x86-64 reference is the assembly build: wvcrosscheck, linked
+      # statically against the same source, reports it.
+      - name: libwavpack build report
+        run: |
+          bin=target/release/wvcrosscheck
+          [ -x "$bin" ] || cargo build --release -p wvcrosscheck
+          "$bin" --version
+          if [ "$(uname -m)" = x86_64 ]; then
+            "$bin" --version | grep -q '^libwavpack_x86_64_asm: yes'
+          fi
+
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: cargo doc (warnings are errors)
+        run: cargo doc --no-deps -p wavpack-rs
+        env:
+          RUSTDOCFLAGS: "-D warnings"

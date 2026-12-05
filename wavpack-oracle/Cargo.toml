@@ -1,0 +1,16 @@
+[package]
+name = "wavpack-oracle"
+version = "0.1.0"
+edition = "2021"
+authors = ["Andrei Constantinescu", "Claude (Anthropic)"]
+publish = false
+license = "BSD-3-Clause"
+description = "TEST-ONLY differential oracle for wavpack-rs: thin FFI to the system libwavpack 5.8.1. Never a dependency of wavpack-rs."
+build = "build.rs"
+
+[dependencies]
+wavpack-rs = { path = "../wavpack-rs" }
+
+[[bin]]
+name = "wvbench"
+path = "src/bin/wvbench.rs"

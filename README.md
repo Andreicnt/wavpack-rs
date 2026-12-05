@@ -1,2 +1,26 @@
 # wavpack-rs
-ADDA Wavepack Rust Implementation
+
+ADDA WavPack Rust implementation — a pure-Rust port of David Bryant's
+[WavPack](https://www.wavpack.com) lossless audio codec, byte-identical to libwavpack 5.8.1
+and as fast as or faster than its hand-written x86-64 assembly.
+
+| Crate | What it is |
+|---|---|
+| [`wavpack-rs`](wavpack-rs/) | The codec: lossless int/float PCM, high/extra modes, DSD, hybrid + `.wvc`, up to 4096 channels; SSE4.1 / NEON kernels with a scalar fallback; block-parallel API. No C, no dependencies. |
+| [`wavpack-oracle`](wavpack-oracle/) | Test-only: differential tests against libwavpack (C) — every stream must be byte-identical. |
+| [`wvcrosscheck`](wvcrosscheck/) | Test tool: runs Rust↔C encode/decode over real audio files (WAV, BWF/BW64/ADM, RF64, W64, DSF, DFF) and proves every rebuilt file is identical to the original. |
+
+```sh
+cargo test --release                        # needs libwavpack 5.8.1 for the oracle tests
+WAVPACK_RS_NO_SIMD=1 cargo test --release   # same, scalar code paths
+cargo test --release -p wavpack-rs          # codec only, no C needed
+```
+
+Prebuilt `wvcrosscheck` / `wvbench` binaries and offline test bundles for Linux x86-64,
+Linux aarch64 and macOS arm64 are attached to each [release](../../releases).
+
+## Authors and licence
+
+WavPack: Copyright (c) 1998-2025 David Bryant. Rust port: Copyright (c) 2026 Andrei
+Constantinescu and Claude (Anthropic). BSD-3-Clause — see [LICENSE](LICENSE) and
+[AUTHORS](AUTHORS).

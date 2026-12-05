@@ -1,0 +1,19 @@
+# wavpack-rs workspace
+[workspace]
+resolver = "2"
+# wavpack-rs:     pure-Rust WavPack codec (no C, no FFI).
+# wavpack-oracle: TEST-ONLY, links libwavpack (C) as a differential oracle.
+# wvcrosscheck:   TEST tool: wavpack-rs vs libwavpack on real audio files.
+members = ["wavpack-rs", "wavpack-oracle", "wvcrosscheck"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[profile.release]
+debug = 1
+codegen-units = 1
+lto = "thin"
+
+[profile.test]
+opt-level = 3

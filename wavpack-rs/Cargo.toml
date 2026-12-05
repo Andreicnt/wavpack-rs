@@ -1,0 +1,17 @@
+[package]
+name = "wavpack-rs"
+version = "0.1.0"
+edition = "2021"
+authors = ["Andrei Constantinescu", "Claude (Anthropic)"]
+license = "BSD-3-Clause"
+description = "Pure-Rust port of the WavPack lossless audio codec (bitstream-compatible with libwavpack 5.8.1)"
+readme = "README.md"
+repository = "https://github.com/Andreicnt/wavpack-rs"
+keywords = ["wavpack", "audio", "codec", "lossless", "compression"]
+categories = ["multimedia::audio", "multimedia::encoding", "compression"]
+
+[dependencies]
+
+[features]
+# Development only: expose `stage_timing_report()` (per-kernel timings) for the prof example.
+stage-timing = []

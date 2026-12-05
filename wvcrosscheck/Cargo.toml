@@ -1,0 +1,20 @@
+[package]
+name = "wvcrosscheck"
+version = "0.1.0"
+edition = "2021"
+authors = ["Andrei Constantinescu", "Claude (Anthropic)"]
+license = "BSD-3-Clause"
+publish = false
+description = "Cross-checks wavpack-rs against libwavpack on real audio files: byte-identical streams, bit-exact round trips of the whole file (header, audio, trailer) through both decoders"
+readme = "README.md"
+repository = "https://github.com/Andreicnt/wavpack-rs"
+build = "build.rs"
+
+# libwavpack (C) is linked either statically, built from its source tree
+# (WAVPACK_SRC=/path/to/wavpack-5.8.1), or from the system via pkg-config. See README.md.
+
+[dependencies]
+wavpack-rs = { path = "../wavpack-rs" }
+sha2 = "0.10"
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
