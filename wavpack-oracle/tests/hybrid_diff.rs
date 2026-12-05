@@ -24,8 +24,14 @@ impl Counts {
             "{name}: {} cases OK (lossless via wvc where enabled; lossy identical to libwavpack, {} lossy streams rejected by both); byte-identical {}/{}; not identical: {:?}",
             self.cases, self.lossy_rejected, self.identical, self.cases, self.not_identical
         );
-        // n=15 hits undefined behaviour in pack_dns.c (reads low_freq[1] of a 1-element array)
-        assert!(self.not_identical.iter().all(|l| l.starts_with("n=15 ")), "{name}: unexpected non-identical output");
+        // n=15 hits undefined behaviour in pack_dns.c (reads low_freq[1] of a 1-element array).
+        // n=1 with a correction stream hits another one: dynamic_noise_shaping() divides by
+        // (sample_count - 1) = 0 and converts the infinite / NaN result to int32_t. x86-64
+        // gives INT32_MIN there (cvttsd2si), which wavpack-rs reproduces; aarch64 saturates
+        // (and gives 0 for NaN), so libwavpack's stream differs on other CPUs. Both streams
+        // are still checked above: lossless with the correction stream, same lossy decode.
+        let ub = |l: &str| l.starts_with("n=15 ") || (!cfg!(target_arch = "x86_64") && matches!(l, "n=1 ch=1" | "n=1 ch=2"));
+        assert!(self.not_identical.iter().all(|l| ub(l)), "{name}: unexpected non-identical output");
     }
 }
 

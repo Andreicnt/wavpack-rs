@@ -1,12 +1,12 @@
 # Notes for upstream WavPack (draft)
 
-Two observations about libwavpack 5.8.1 made while cross-checking
+Three observations about libwavpack 5.8.1 made while cross-checking
 [wavpack-rs](../wavpack-rs) against it. Everything below was verified with the 5.8.1 release
 tarball (`wavpack-5.8.1.tar.xz`, SHA-256
 `7322775498602c8850afcfc1ae38f99df4cbcd51386e873d6b0f8047e55c0c26`), built with
 `./configure --disable-shared --enable-static`, with and without `--disable-asm`, with GCC
 14.2 on x86-64 Linux. Nothing else (other platforms, other versions, other build systems)
-was tested.
+was tested, except the aarch64 cross build (run under qemu) of section 3.
 
 ## 1. Trailing wrapper data above 16 MiB is cut short on decoding, without a warning
 
@@ -180,3 +180,22 @@ Both files decode to `quiet.wav` exactly, with either build. In the default mode
 the two builds give the same file for this input. Builds for CPUs other than x86 (for
 example aarch64 Linux and Apple Silicon) use the portable C `log2buffer()` (configure.ac,
 src/wavpack_local.h); we have not run this reproducer on those machines.
+
+## 3. One-sample hybrid block with a correction stream: float-to-int conversion of inf / NaN
+
+In `dynamic_noise_shaping()` (src/pack_dns.c, line 119) with a correction stream,
+
+```c
+wps->dc.shaping_delta [0] = wps->dc.shaping_delta [1] =
+    (int32_t) floor ((final_y - initial_y) / (sample_count - 1) * 65536.0 + 0.5);
+```
+
+divides by zero when the block has one sample, and converting the resulting infinity or
+NaN to `int32_t` is undefined behaviour in C; x86-64 (`cvttsd2si`) gives `INT32_MIN`,
+aarch64 (`fcvtzs`) saturates and gives 0 for NaN.
+
+What we observed: a one-sample 16-bit file (mono, and stereo), encoded through the library
+API in hybrid mode at 3.0 bits per sample with a correction stream and default (dynamic)
+noise shaping, gives the same `.wv` with the x86-64 build as wavpack-rs (which emulates the
+x86-64 conversion), and a different `.wv` with libwavpack 5.8.1 built for aarch64 (GCC 14
+cross compiler, run under qemu user-mode emulation; not tested on real ARM hardware).

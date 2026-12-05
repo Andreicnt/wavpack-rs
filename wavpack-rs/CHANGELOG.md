@@ -31,6 +31,11 @@ All notable changes to this project are documented here. The format follows
 - CI: every oracle test that demanded byte identity failed on aarch64 Linux and Apple
   Silicon, where libwavpack is the portable C build (first: `fuzz_property`'s
   `property_random_configs`).
+- `hybrid_diff` on aarch64: a hybrid block of one sample with a correction stream hits
+  undefined behaviour in libwavpack's `pack_dns.c` (division by zero, then an infinite /
+  NaN double converted to `int32_t`), which x86-64 and aarch64 resolve differently;
+  wavpack-rs follows x86-64. The test now allows that difference (still lossless, same
+  lossy decode) off x86-64 only.
 - wvcrosscheck: a trailer above libwavpack's reader limit (pieces of up to 1,000,000 bytes
   are added only while less than 16 MiB are held, so at most 17,000,000 bytes come back)
   was reported as FATAL. It is now predicted from the stream and classified as `limit`

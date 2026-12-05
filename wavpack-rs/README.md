@@ -192,6 +192,12 @@ the C code). wavpack-rs does not read out of bounds, so its output can differ fr
 libwavpack's in that case only (4 of the 1486 hybrid test cases); the stream is valid and
 decodes the same either way.
 
+Related, CPU-dependent: in hybrid mode with a correction stream and dynamic noise shaping, a
+block of a single sample makes `pack_dns.c` divide by zero and convert the infinite or NaN
+result to `int32_t` (undefined behaviour). x86-64 gives `INT32_MIN`, and wavpack-rs
+reproduces that on every CPU; libwavpack built for aarch64 saturates instead, so there its
+stream differs in that case (the test suite allows exactly this on non-x86-64 hosts).
+
 ## Performance
 
 Single thread, MB/s of PCM, best of 3 (`cargo run --release -p wavpack-oracle --bin wvbench -- 10`).
