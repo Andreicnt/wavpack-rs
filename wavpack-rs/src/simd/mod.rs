@@ -10,10 +10,12 @@
 //!
 //! All `unsafe` here is of one kind: calling a function compiled with
 //! `#[target_feature(enable = ...)]` (and the `std::arch` intrinsics inside it). That is sound
-//! exactly when the CPU supports the feature: on x86-64, [`level`] checks SSE4.1 at run time
-//! with `is_x86_feature_detected!` before any such call; on aarch64, NEON is part of the
-//! target's baseline. Every other target uses the scalar code. The kernels access memory only through
-//! safe slices (no raw pointers), so they need no further invariants.
+//! exactly when the CPU supports the feature: on x86-64, [`level`] checks SSE4.1 (and AVX2)
+//! at run time with `is_x86_feature_detected!` before any such call; on aarch64, NEON is part
+//! of the target's baseline. Every other target uses the scalar code. The kernels access
+//! memory only through safe slices: vector loads and stores take their pointer from a slice
+//! of exactly the vector's length (bounds-checked by the slicing), and table lookups by
+//! AVX2 gathers use indices masked to the table's size.
 //!
 //! Every kernel has a scalar twin in safe Rust and must produce bit-identical results (see
 //! the tests here and the differential suite, which can be run with the SIMD paths disabled
@@ -24,6 +26,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(target_arch = "aarch64")]
 mod neon;
+#[cfg(target_arch = "aarch64")]
+mod search_neon;
+#[cfg(target_arch = "x86_64")]
+mod search_x86;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -36,37 +42,57 @@ pub enum Level {
     Sse41 = 2,
     /// aarch64 NEON (always present on aarch64).
     Neon = 3,
+    /// x86-64 with SSE4.1 and AVX2 (the SSE4.1 kernels, plus 8-lane kernels for the filter
+    /// search of the extra modes).
+    Avx2 = 4,
 }
 
 static LEVEL: AtomicU8 = AtomicU8::new(0);
 
 /// The SIMD level in use (detected once, then cached). `WAVPACK_RS_NO_SIMD` (any value other
-/// than empty or `0`) forces the scalar code paths, for testing and comparison.
+/// than empty or `0`) forces the scalar code paths, for testing and comparison;
+/// `WAVPACK_RS_NO_AVX2` (likewise) limits x86-64 to the SSE4.1 kernels.
 #[inline]
 pub fn level() -> Level {
     match LEVEL.load(Ordering::Relaxed) {
         1 => Level::Scalar,
         2 => Level::Sse41,
         3 => Level::Neon,
+        4 => Level::Avx2,
         _ => detect(),
     }
 }
 
 #[cold]
 fn detect() -> Level {
-    let forced_off = std::env::var_os("WAVPACK_RS_NO_SIMD").is_some_and(|v| !v.is_empty() && v != "0");
+    let forced_off = env_flag("WAVPACK_RS_NO_SIMD");
     let l = if forced_off { Level::Scalar } else { detect_cpu() };
     LEVEL.store(l as u8, Ordering::Relaxed);
     l
 }
 
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 #[cfg(target_arch = "x86_64")]
 fn detect_cpu() -> Level {
     if is_x86_feature_detected!("sse4.1") {
-        Level::Sse41
+        if is_x86_feature_detected!("avx2") && !env_flag("WAVPACK_RS_NO_AVX2") {
+            Level::Avx2
+        } else {
+            Level::Sse41
+        }
     } else {
         Level::Scalar
     }
+}
+
+/// SSE4.1 is available (levels `Sse41` and `Avx2`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn sse41() -> bool {
+    matches!(level(), Level::Sse41 | Level::Avx2)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -84,7 +110,7 @@ fn detect_cpu() -> Level {
 #[inline]
 pub fn stereo_decorr(buffer: &mut [i32], passes: &mut [DecorrPass], joint: bool) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if level() == Level::Sse41 {
+    if sse41() {
         return x86::stereo_decorr(buffer, passes, joint);
     }
     #[cfg(target_arch = "aarch64")]
@@ -100,7 +126,7 @@ pub fn stereo_decorr(buffer: &mut [i32], passes: &mut [DecorrPass], joint: bool)
 #[inline]
 pub fn unpack_stereo_decorr(buffer: &mut [i32], passes: &mut [DecorrPass]) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if level() == Level::Sse41 {
+    if sse41() {
         return x86::unpack_stereo_decorr(buffer, passes);
     }
     #[cfg(target_arch = "aarch64")]
@@ -109,6 +135,24 @@ pub fn unpack_stereo_decorr(buffer: &mut [i32], passes: &mut [DecorrPass]) -> bo
     }
     let _ = (buffer, passes);
     false
+}
+
+/// `utils::log2buffer()` (the sum of `wp_log2(|sample|)`, or `u32::MAX` when some value's
+/// log reaches `limit`), with the SIMD kernel of the current level. Bit-identical to the
+/// scalar function for every input and limit.
+#[inline]
+pub fn log2buffer(samples: &[i32], limit: i32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    match level() {
+        Level::Avx2 => return search_x86::log2buffer_avx2(samples, limit),
+        Level::Sse41 => return search_x86::log2buffer_sse41(samples, limit),
+        _ => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level() == Level::Neon {
+        return search_neon::log2buffer(samples, limit);
+    }
+    crate::utils::log2buffer(samples, limit)
 }
 
 #[cfg(test)]
@@ -159,6 +203,63 @@ mod tests {
         a.iter().zip(b).all(|(x, y)| {
             x.weight_a == y.weight_a && x.weight_b == y.weight_b && x.samples_a == y.samples_a && x.samples_b == y.samples_b
         })
+    }
+
+    /// Every `log2buffer()` kernel this CPU can run, on random buffers (lengths around the
+    /// vector and chunk sizes, blocks of <= 4 significant bits, extremes, zeros) and limits
+    /// (none, the search limits with and without the portable raise, odd and negative ones,
+    /// and the log of a value of the buffer itself, so that hitting the limit at any
+    /// position is covered), against the scalar function.
+    #[test]
+    fn log2buffer_simd_matches_scalar() {
+        let mut kernels: Vec<(&str, fn(&[i32], i32) -> u32)> = vec![("dispatch", log2buffer)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("sse4.1") {
+                kernels.push(("sse4.1", search_x86::log2buffer_sse41));
+            }
+            if is_x86_feature_detected!("avx2") {
+                kernels.push(("avx2", search_x86::log2buffer_avx2));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        kernels.push(("neon", search_neon::log2buffer));
+        let mut rng = Rng(5);
+        let mut cases = 0usize;
+        for round in 0..4000 {
+            let n = match round % 4 {
+                0 => (rng.next() % 40) as usize,
+                1 => 250 + (rng.next() % 20) as usize,
+                2 => 500 + (rng.next() % 600) as usize,
+                _ => (rng.next() % 3000) as usize,
+            };
+            let bits = [1, 2, 3, 4, 5, 8, 9, 12, 16, 20, 24, 25, 28, 31, 32][round % 15];
+            let mut v: Vec<i32> = (0..n).map(|_| rng.sample(bits)).collect();
+            if round % 7 == 0 && n > 0 {
+                let k = (rng.next() % n as u64) as usize;
+                v[k] = [i32::MIN, i32::MAX, -1, 1, 255, 256, -256, 1 << 24, (1 << 24) - 1][(rng.next() % 9) as usize];
+            }
+            let mut limits = vec![0, 1, -1, i32::MIN, i32::MAX, (rng.next() % 9000) as i32];
+            for mag in [0, 1, 2, 4, 8, 16, 24, 27] {
+                let l = ((mag + 4) * 256).min(6912);
+                limits.push(l);
+                limits.push(l.max(9 << 8));
+            }
+            if n > 0 {
+                let k = (rng.next() % n as u64) as usize;
+                let l = crate::utils::wp_log2(v[k].wrapping_abs() as u32);
+                limits.extend([l, l + 1, l - 1]);
+            }
+            for &limit in &limits {
+                let want = crate::utils::log2buffer(&v, limit);
+                for (name, k) in &kernels {
+                    assert_eq!(k(&v, limit), want, "{name}: n={n} bits={bits} limit={limit}");
+                }
+                cases += 1;
+            }
+        }
+        let names: Vec<&str> = kernels.iter().map(|k| k.0).collect();
+        eprintln!("log2buffer_simd_matches_scalar: {cases} buffers x limits identical ({names:?})");
     }
 
     #[test]

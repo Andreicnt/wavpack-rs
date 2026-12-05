@@ -42,6 +42,7 @@
 
 use crate::decorr::{mono_step, stereo_step, store, Regs, Ring};
 use crate::pack::{PackCtx, PackStream};
+use crate::simd::log2buffer;
 use crate::utils::*;
 use crate::words::{nosend_word, scan_word};
 
