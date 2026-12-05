@@ -4,7 +4,46 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - unreleased
+## [0.1.1] - unreleased
+
+### Added
+
+- `EncodeConfig::log2_portable` (default `false`): produce the output of libwavpack's
+  portable C build instead of its x86-64 assembly build. The two `log2buffer()` versions
+  can choose different (equally valid) filters for blocks with at most 4 significant
+  bits; the option raises the filter search's limit to `9 << 8`, which makes wavpack-rs
+  reproduce the portable version exactly. The encoder's speed is unchanged. (A new public
+  field: code that builds `EncodeConfig` with a struct literal must add it; code using
+  `EncodeConfig::new` is unaffected.)
+- wavpack-oracle: `lib_build()` detects at run time whether the linked libwavpack has the
+  x86-64 assembly (a probe encode, cross-checked against `log2buffer_x64` in a static
+  library), and `for_oracle()` sets `log2_portable` to match; every C comparison now
+  demands byte identity on aarch64 Linux and Apple Silicon too. `fuzz_property` also checks
+  the other setting (lossless; differs only from a block of <= 4 significant bits on).
+- wvcrosscheck: the same detection (also for a system library, which used to be
+  "unknown"); wavpack-rs runs with the matching `log2_portable`, so the streams must be
+  identical on every CPU.
+- `docs/upstream-notes.md`: the trailer limit and the asm / portable difference of
+  libwavpack 5.8.1, with reproducers.
+
+### Fixed
+
+- CI: every oracle test that demanded byte identity failed on aarch64 Linux and Apple
+  Silicon, where libwavpack is the portable C build (first: `fuzz_property`'s
+  `property_random_configs`).
+- wvcrosscheck: a trailer above libwavpack's reader limit (pieces of up to 1,000,000 bytes
+  are added only while less than 16 MiB are held, so at most 17,000,000 bytes come back)
+  was reported as FATAL. It is now predicted from the stream and classified as `limit`
+  when libwavpack's rebuild is exactly the original cut there and every wavpack-rs decode
+  is exact; anything else is still FATAL. `wvunpack` silently drops the rest of such a
+  trailer (see `docs/upstream-notes.md`).
+- wvcrosscheck memory: the header and trailer are no longer copied into each mode's
+  configuration, libwavpack's wrapper data is verified in place, the two encoders' final
+  blocks are written out one after the other, and on Linux (glibc) allocations of 1 MiB
+  or more are returned to the OS when freed. Peak RSS with three threads over files with
+  18 to 26 MB trailers: 535 MB before, about 260 MB now.
+
+## [0.1.0] - 2026-12-05
 
 First release: a pure-Rust port of the WavPack 5.8.1 codec, byte-identical to libwavpack
 5.8.1 (x86-64 build).
