@@ -9,6 +9,13 @@
 //!
 //! `WVBENCH_CHUNK=<frames>`: encode the material as independent streams of that many frames
 //! (both codecs, same chunks), as a store that keeps short segments would.
+//!
+//! `WVBENCH_MODES=<list>`: comma-separated modes to run (default `default,high`), each
+//! `fast`, `default`, `high` or `vhigh`, optionally with an extra level: `default-x4`,
+//! `high-x6`, or just `x4` (= `default-x4`).
+//!
+//! `WVBENCH_CASES=<list>`: comma-separated substrings; only material whose name contains
+//! one of them is run (e.g. `mono,5.1`).
 
 use std::time::Instant;
 use wavpack_oracle::{oracle_decode, oracle_encode};
@@ -64,7 +71,28 @@ fn best_of<F: FnMut() -> usize>(n: usize, mut f: F) -> (f64, usize) {
     (best, size)
 }
 
+/// One `WVBENCH_MODES` entry: (label, mode, extra level).
+fn parse_mode(m: &str) -> (String, Mode, u32) {
+    let (base, extra) = match m.split_once("-x") {
+        Some((b, x)) => (b, x.parse().expect("extra level 0..=6")),
+        None if m.starts_with('x') => ("default", m[1..].parse().expect("extra level 0..=6")),
+        None => (m, 0),
+    };
+    let mode = match base {
+        "fast" => Mode::Fast,
+        "default" => Mode::Default,
+        "high" => Mode::High,
+        "vhigh" => Mode::VeryHigh,
+        _ => panic!("unknown mode {m}"),
+    };
+    let label = if extra > 0 { format!("{base}-x{extra}") } else { base.to_string() };
+    (label, mode, extra)
+}
+
 fn main() {
+    let modes: Vec<(String, Mode, u32)> =
+        std::env::var("WVBENCH_MODES").unwrap_or_else(|_| "default,high".into()).split(',').map(parse_mode).collect();
+    let only: Vec<String> = std::env::var("WVBENCH_CASES").map(|s| s.split(',').map(String::from).collect()).unwrap_or_default();
     let secs: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(20);
     let chunk: usize = std::env::var("WVBENCH_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let cases: [(&str, usize, u32, u32, bool, u32); 7] = [
@@ -76,15 +104,21 @@ fn main() {
         ("stereo 24-bit 192k", 2, 24, 3, false, 192000),
         ("128ch 24-bit 48k (ADM)", 128, 24, 3, false, 48000),
     ];
-    println!("{:<26} {:<8} {:>10} {:>10} {:>10} {:>10} {:>8} {:>9}", "material", "mode", "enc rs", "enc C", "dec rs", "dec C", "ratio", "identical");
+    println!("{:<26} {:<10} {:>10} {:>10} {:>10} {:>10} {:>8} {:>9}", "material", "mode", "enc rs", "enc C", "dec rs", "dec C", "ratio", "identical");
     for (name, ch, bits, bytes, float, rate) in cases {
+        if !only.is_empty() && !only.iter().any(|o| name.contains(o.as_str())) {
+            continue;
+        }
         let frames = if ch > 8 { rate as usize * 2 } else { rate as usize * secs };
         let s = material(ch, frames, rate as f64, bits, float);
         let pcm_mb = (frames * ch * bytes as usize) as f64 / 1e6;
-        for mode in [Mode::Default, Mode::High] {
+        for (label, mode, extra) in &modes {
+            let mode = *mode;
             // (log2_portable only matters for blocks of <= 4 significant bits and does not
             // change the speed; it keeps the "identical" column meaningful on any build)
-            let cfg = wavpack_oracle::for_oracle(&EncodeConfig::new(ch as u32, bits, bytes, float, rate, mode));
+            let mut cfg = EncodeConfig::new(ch as u32, bits, bytes, float, rate, mode);
+            cfg.extra = *extra;
+            let cfg = wavpack_oracle::for_oracle(&cfg);
             let mut rs_out = Vec::new();
             let mut c_out = Vec::new();
             let (t_enc_rs, size, t_enc_c);
@@ -121,9 +155,9 @@ fn main() {
                 )
             };
             println!(
-                "{:<26} {:<8} {:>9.1}  {:>9.1}  {:>9.1}  {:>9.1}  {:>7.3} {:>9}",
+                "{:<26} {:<10} {:>9.1}  {:>9.1}  {:>9.1}  {:>9.1}  {:>7.3} {:>9}",
                 name,
-                format!("{mode:?}"),
+                label,
                 pcm_mb / t_enc_rs,
                 pcm_mb / t_enc_c,
                 pcm_mb / t_dec_rs,
