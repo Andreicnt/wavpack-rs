@@ -124,10 +124,11 @@ pub struct EncodeConfig {
     /// first block, or in the metadata-only block that ends the header when the header is
     /// large), in the order given. Every WavPack decoder skips them: each id must be in
     /// `0x30..=0x3e`, i.e. have `ID_OPTIONAL_DATA` (`0x20`) set and lie outside the ids
-    /// libwavpack 5.8.1 defines (`0x20..=0x2f`). Consecutive entries with the same id are
-    /// merged into one sub-block (as libwavpack merges wrapper data), and the data is split
-    /// over several blocks only if the metadata waiting to be written exceeds 1,000,000
-    /// bytes. Empty by default (the stream is then exactly libwavpack's).
+    /// libwavpack 5.8.1 defines (`0x20..=0x2f`). Each entry is stored whole in one
+    /// sub-block: if it does not fit in the block being filled (1,000,000 bytes of
+    /// metadata, as for the wrapper), that block is written first; only an entry larger
+    /// than 1,000,000 bytes is split (into consecutive sub-blocks with the same id).
+    /// Empty by default (the stream is then exactly libwavpack's).
     ///
     /// ```
     /// use wavpack_rs::{EncodeConfig, Mode};
@@ -883,6 +884,11 @@ fn prepare(cfg: &EncodeConfig, total_samples: i64, out: &mut Vec<u8>) -> Result<
         add_to_metadata(&mut ctx, id, h, out);
     }
     for (id, data) in &cfg.extra_metadata {
+        // keep each entry in one sub-block: if it does not fit in the block being filled,
+        // write that block first (an entry is split only if it alone exceeds the block)
+        if pending_bytes(&ctx) + data.len() > MAX_METABYTES {
+            write_pending_block(&mut ctx, out);
+        }
         add_to_metadata(&mut ctx, *id, data, out);
     }
 
@@ -907,6 +913,9 @@ fn prepare(cfg: &EncodeConfig, total_samples: i64, out: &mut Vec<u8>) -> Result<
     Ok(Prepared { streams, ctx, layout, block_samples, max_samples, wvc_flag })
 }
 
+/// Metadata bytes per metadata-only block (`MAX_METABYTES` in pack_utils.c).
+const MAX_METABYTES: usize = 1_000_000;
+
 /// Bytes of metadata waiting to be written (`wpc->metabytes`).
 fn pending_bytes(ctx: &PackCtx) -> usize {
     ctx.pending_metadata.iter().map(|(_, d)| d.len()).sum()
@@ -925,7 +934,6 @@ fn write_pending_block(ctx: &mut PackCtx, out: &mut Vec<u8>) {
 /// 1,000,000 bytes are pending, so that a wrapper of any size is split exactly as
 /// libwavpack splits it.
 fn add_to_metadata(ctx: &mut PackCtx, id: u8, data: &[u8], out: &mut Vec<u8>) {
-    const MAX_METABYTES: usize = 1_000_000;
     let mut src = data;
     while !src.is_empty() {
         if ctx.pending_metadata.last().is_some_and(|(last, _)| *last == id) {

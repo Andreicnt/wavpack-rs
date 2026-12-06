@@ -204,11 +204,12 @@ fn stream_decoder_equals_whole() {
 /// `EncodeConfig::extra_metadata` (application sub-blocks in `0x30..=0x3e`): with an empty
 /// list the stream is libwavpack's; with data, libwavpack and wavpack-rs both skip it and
 /// return the same samples, wrapper and MD5 sum, for small and multi-block headers, and the
-/// data is in the stream verbatim.
+/// data is in the stream verbatim, in one piece (also when the header leaves less room in
+/// the block being filled than the entry needs: 999,900 and 1,999,850 bytes).
 #[test]
 fn extra_metadata_is_skipped_by_both_decoders() {
     let samples = pcm(2, 40_000, 5);
-    for &h in &[44usize, 20_000, 1_500_000] {
+    for &h in &[44usize, 20_000, 999_900, 1_500_000, 1_999_850] {
         let header = bytes(h, h as u64);
         let trailer = bytes(3_001, 77);
         let mut cfg = EncodeConfig::new(2, 16, 2, false, 44_100, Mode::High);
