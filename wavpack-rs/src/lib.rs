@@ -299,7 +299,10 @@ pub mod qmode {
 }
 
 /// Decoding / encoding errors.
+///
+/// New variants may be added in minor versions (`#[non_exhaustive]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The stream is structurally invalid or inconsistent.
     Corrupt(&'static str),
@@ -331,7 +334,10 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Stream information returned by [`decode`].
+///
+/// Fields may be added in minor versions (`#[non_exhaustive]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Info {
     /// Number of channels.
     pub channels: u32,
@@ -366,10 +372,11 @@ pub struct Info {
     pub qmode: u32,
     /// MD5 sum of the audio, if the encoder stored one.
     pub md5: Option<[u8; 16]>,
-    /// Wrapper header (e.g. the RIFF header of the source WAV file), stored verbatim.
-    pub riff_header: Vec<u8>,
-    /// Wrapper trailer (data after the audio in the source file), stored verbatim.
-    pub riff_trailer: Vec<u8>,
+    /// Wrapper header (every byte of the source file before the audio, e.g. a WAV file's
+    /// RIFF header), stored verbatim. [`EncodeConfig::wrapper_header`] on the encoder side.
+    pub wrapper_header: Vec<u8>,
+    /// Wrapper trailer (every byte of the source file after the audio), stored verbatim.
+    pub wrapper_trailer: Vec<u8>,
     /// Channel identities beyond the channel mask (WavPack 5 extension), if stored.
     pub channel_identities: Option<Vec<u8>>,
 }
@@ -531,14 +538,9 @@ pub fn encode_dsd(bytes: &[u8], channels: u32, byte_rate: u32, qmode: u32, high:
 ///
 /// let pcm: Vec<i32> = (0..44_100).map(|i| ((i as f64 * 0.01).sin() * 12_000.0) as i32).collect();
 /// let mut cfg = EncodeConfig::new(1, 16, 2, false, 44_100, Mode::Default);
-/// cfg.hybrid = Some(HybridConfig {
-///     bitrate: 3.0, // bits per sample
-///     kbps: false,
-///     create_wvc: true,
-///     optimize_wvc: false,
-///     shaping: None,
-///     calc_noise: false,
-/// });
+/// let mut hybrid = HybridConfig::new(3.0); // bits per sample
+/// hybrid.create_wvc = true;
+/// cfg.hybrid = Some(hybrid);
 ///
 /// let out = wavpack_rs::encode_full(&pcm, &cfg)?;
 /// let wvc = out.wvc.expect("correction stream requested");

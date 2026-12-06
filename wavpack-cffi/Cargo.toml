@@ -14,4 +14,4 @@ build = "build.rs"
 # via pkg-config. See build.rs.
 
 [dependencies]
-wavpack-rs = { path = "../wavpack-rs", version = "0.2.0" }
+wavpack-rs = { path = "../wavpack-rs", version = "1.0.0" }

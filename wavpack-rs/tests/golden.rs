@@ -111,14 +111,9 @@ pub fn setup(case: &Case) -> (Vec<i32>, EncodeConfig) {
     let mut cfg = EncodeConfig::new(case.ch, case.bits, case.bytes, case.float, 48000, case.mode);
     cfg.extra = case.extra;
     if case.hybrid {
-        cfg.hybrid = Some(HybridConfig {
-            bitrate: 3.0,
-            kbps: false,
-            create_wvc: true,
-            optimize_wvc: false,
-            shaping: None,
-            calc_noise: false,
-        });
+        let mut h = HybridConfig::new(3.0);
+        h.create_wvc = true;
+        cfg.hybrid = Some(h);
     }
     (s, cfg)
 }

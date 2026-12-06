@@ -46,7 +46,7 @@ fn large_wrappers_byte_identical() {
             assert!(rs == c, "header {h} trailer {t} format {ff}: stream differs from libwavpack");
             let (dec, info) = wavpack_rs::decode(&rs).unwrap();
             assert_eq!(dec, samples);
-            assert!(info.riff_header == header && info.riff_trailer == trailer, "wrapper lost (header {h}, trailer {t})");
+            assert!(info.wrapper_header == header && info.wrapper_trailer == trailer, "wrapper lost (header {h}, trailer {t})");
             // libwavpack returns the header (up to its 16 MiB wrapper limit)
             let o = oracle_decode(&rs, None, OPEN_WRAPPER | OPEN_ALT_TYPES).unwrap();
             assert_eq!(o.errors, 0);
@@ -70,8 +70,8 @@ fn large_wrappers_byte_identical() {
             assert!(rs == c, "DSD {ext} header {h}: stream differs");
             let (back, info) = wavpack_rs::decode_dsd(&rs).unwrap();
             assert_eq!(back, dsd);
-            assert_eq!(&info.riff_header, cfg.wrapper_header.as_ref().unwrap());
-            assert_eq!(info.riff_trailer, cfg.wrapper_trailer.clone().unwrap_or_default());
+            assert_eq!(&info.wrapper_header, cfg.wrapper_header.as_ref().unwrap());
+            assert_eq!(info.wrapper_trailer, cfg.wrapper_trailer.clone().unwrap_or_default());
             let o = oracle_decode(&rs, None, OPEN_WRAPPER | OPEN_ALT_TYPES | OPEN_DSD_NATIVE).unwrap();
             assert!(o.wrapper.starts_with(cfg.wrapper_header.as_ref().unwrap()));
             cases += 1;
@@ -169,7 +169,7 @@ fn stream_decoder_equals_whole() {
             let (out, info, header) = stream_decode(&wv, piece).unwrap();
             assert!(out == whole, "piece {piece}: samples differ");
             assert_eq!(info, winfo);
-            assert_eq!(header, winfo.riff_header, "header must be complete when the first samples come out");
+            assert_eq!(header, winfo.wrapper_header, "header must be complete when the first samples come out");
         }
         // with trailing tags
         let mut tagged = wv.clone();
@@ -225,7 +225,7 @@ fn extra_metadata_is_skipped_by_both_decoders() {
         assert!(rs.windows(app.len()).any(|w| w == app.as_slice()));
         let (dec, info) = wavpack_rs::decode(&rs).unwrap();
         assert_eq!(dec, samples);
-        assert!(info.riff_header == header && info.riff_trailer == trailer);
+        assert!(info.wrapper_header == header && info.wrapper_trailer == trailer);
         assert_eq!(info.md5, Some([0x11; 16]));
         let o = oracle_decode(&rs, None, OPEN_WRAPPER).unwrap();
         assert_eq!(o.errors, 0);

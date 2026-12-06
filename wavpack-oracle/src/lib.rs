@@ -340,7 +340,7 @@ pub fn oracle_encode(samples: &[i32], cfg: &EncodeConfig) -> Result<(Vec<u8>, Ve
         num_tag_strings: 0,
         tag_strings: std::ptr::null_mut(),
     };
-    let chan_ids: Option<Vec<u8>> = cfg.channel_ids.as_ref().map(|v| {
+    let chan_ids: Option<Vec<u8>> = cfg.channel_identities.as_ref().map(|v| {
         let mut x = v.clone();
         x.push(0);
         x

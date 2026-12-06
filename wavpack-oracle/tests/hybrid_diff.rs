@@ -80,7 +80,9 @@ fn check(s: &[i32], cfg: &EncodeConfig, label: &str, cnt: &mut Counts) {
 
 fn hcfg(fmt: Fmt, ch: u32, rate: u32, mode: Mode, bitrate: f32, kbps: bool, wvc: bool, shaping: Option<f32>, opt_wvc: bool) -> EncodeConfig {
     let mut c = EncodeConfig::new(ch, fmt.bits, fmt.bytes, fmt.float, rate, mode);
-    c.hybrid = Some(HybridConfig { bitrate, kbps, create_wvc: wvc, optimize_wvc: opt_wvc, shaping, calc_noise: false });
+    let mut h = HybridConfig::new(bitrate);
+    (h.kbps, h.create_wvc, h.optimize_wvc, h.shaping) = (kbps, wvc, opt_wvc, shaping);
+    c.hybrid = Some(h);
     c
 }
 

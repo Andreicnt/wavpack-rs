@@ -4,7 +4,10 @@
 #   ubuntu-latest      x86-64 Linux   (SSE4.1 kernels; libwavpack with its x86-64 assembly)
 #   ubuntu-24.04-arm   aarch64 Linux  (NEON kernels; libwavpack portable C)
 #   macos-latest       Apple Silicon  (NEON kernels; libwavpack portable C)
-# each once with the SIMD kernels and once with WAVPACK_RS_NO_SIMD=1 (scalar code paths).
+# each once with the SIMD kernels and once with WAVPACK_RS_NO_SIMD=1 (scalar code paths);
+# the SIMD runs also test the codec with every per-family kernel override. The msrv job
+# builds and tests the published crates (wavpack-rs, wavpack-container) with the minimum
+# supported Rust version declared in their Cargo.toml (`rust-version`).
 #
 # Third-party actions are pinned to full commit SHAs (the comment names the release).
 # Rust comes from the rustup that every GitHub-hosted runner has, so no toolchain action
@@ -64,6 +67,17 @@ jobs:
       - name: cargo test --release
         run: cargo test --release
 
+      # Every kernel choice must give the same bytes: the codec's tests (golden streams,
+      # kernel-vs-scalar checks, doctests) with each per-family override.
+      - name: kernel family overrides
+        if: matrix.simd == 'simd'
+        run: |
+          for o in WAVPACK_RS_SIMD_STEREO=0 WAVPACK_RS_SIMD_SEARCH=0 WAVPACK_RS_SIMD_MONO=0 \
+                   WAVPACK_RS_SIMD_MONO=1 WAVPACK_RS_SIMD_MONO=fused; do
+            echo "== $o"
+            env "$o" cargo test --release -p wavpack-rs
+          done
+
       # Second proof that the x86-64 reference is the assembly build: wvcrosscheck, linked
       # statically against the same source, reports it.
       - name: libwavpack build report
@@ -74,6 +88,17 @@ jobs:
           if [ "$(uname -m)" = x86_64 ]; then
             "$bin" --version | grep -q '^libwavpack_x86_64_asm: yes'
           fi
+
+  msrv:
+    name: msrv (Rust 1.79)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust 1.79
+        run: rustup toolchain install 1.79 --profile minimal && rustc +1.79 -V
+      # only the published crates: the test tools' dependencies need a newer Cargo
+      - name: cargo +1.79 test --release (wavpack-rs, wavpack-container)
+        run: cargo +1.79 test --release -p wavpack-rs -p wavpack-container --features wavpack-container/testfiles
 
   docs:
     name: docs

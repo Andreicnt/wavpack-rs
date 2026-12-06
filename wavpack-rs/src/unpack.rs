@@ -236,8 +236,8 @@ pub struct ContextMeta {
     pub version_five: bool,
     pub file_extension: String,
     pub alt_header: Vec<u8>,
-    pub riff_header: Vec<u8>,
-    pub riff_trailer: Vec<u8>,
+    pub wrapper_header: Vec<u8>,
+    pub wrapper_trailer: Vec<u8>,
 }
 
 impl ContextMeta {
@@ -667,12 +667,12 @@ impl<'a> Unpacker<'a> {
                 None => false,
             },
             ID_RIFF_HEADER => {
-                ctx.riff_header.extend_from_slice(data);
+                ctx.wrapper_header.extend_from_slice(data);
                 ctx.wrapper.extend_from_slice(data);
                 true
             }
             ID_RIFF_TRAILER => {
-                ctx.riff_trailer.extend_from_slice(data);
+                ctx.wrapper_trailer.extend_from_slice(data);
                 ctx.wrapper.extend_from_slice(data);
                 true
             }
@@ -681,7 +681,7 @@ impl<'a> Unpacker<'a> {
                 true
             }
             ID_ALT_TRAILER => {
-                ctx.riff_trailer.extend_from_slice(data);
+                ctx.wrapper_trailer.extend_from_slice(data);
                 true
             }
             ID_MD5_CHECKSUM => {

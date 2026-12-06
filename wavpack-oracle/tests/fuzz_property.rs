@@ -225,7 +225,7 @@ fn fuzz_corrupted_streams() {
         let frames = 1 + rng.below(5000) as usize;
         let s = random_signal(&mut rng, fmt, cfg.channels, frames);
         if k % 4 == 1 && !cfg.float {
-            cfg.hybrid = Some(wavpack_rs::HybridConfig { bitrate: 3.0, kbps: false, create_wvc: false, optimize_wvc: false, shaping: None, calc_noise: false });
+            cfg.hybrid = Some(wavpack_rs::HybridConfig::new(3.0));
         }
         let mut st = wavpack_rs::encode_with(&s, &cfg).unwrap();
         if k % 3 == 0 {

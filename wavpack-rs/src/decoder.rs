@@ -251,8 +251,8 @@ impl State {
                     config_flags: ctx.config_flags,
                     qmode: ctx.qmode,
                     md5: None,
-                    riff_header: Vec::new(),
-                    riff_trailer: Vec::new(),
+                    wrapper_header: Vec::new(),
+                    wrapper_trailer: Vec::new(),
                     channel_identities: None,
                 });
                 if group_chans < self.nch {
@@ -302,10 +302,10 @@ impl State {
 
     /// The wrapper header seen so far (`ID_RIFF_HEADER` and `ID_ALT_HEADER` data).
     fn header(&self) -> &[u8] {
-        if self.ctx.riff_header.is_empty() {
+        if self.ctx.wrapper_header.is_empty() {
             &self.ctx.alt_header
         } else {
-            &self.ctx.riff_header
+            &self.ctx.wrapper_header
         }
     }
 
@@ -324,10 +324,10 @@ impl State {
         info.md5 = ctx.md5.or(ctx.alt_md5);
         // libwavpack returns RIFF and ALT wrapper data alike (WavpackGetWrapperData() with
         // OPEN_ALT_TYPES); a stream holds one kind or the other
-        let mut header = std::mem::take(&mut ctx.riff_header);
+        let mut header = std::mem::take(&mut ctx.wrapper_header);
         header.extend_from_slice(&ctx.alt_header);
-        info.riff_header = header;
-        info.riff_trailer = std::mem::take(&mut ctx.riff_trailer);
+        info.wrapper_header = header;
+        info.wrapper_trailer = std::mem::take(&mut ctx.wrapper_trailer);
         info.channel_identities = ctx.channel_identities.take();
         Ok(info)
     }
@@ -372,6 +372,15 @@ pub struct StreamDecoder {
     tags: bool,
 }
 
+impl std::fmt::Debug for StreamDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamDecoder")
+            .field("info", &self.st.info)
+            .field("frames_decoded", &self.st.decoded)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for StreamDecoder {
     fn default() -> Self {
         Self::new()
@@ -385,7 +394,7 @@ impl StreamDecoder {
     }
 
     /// The stream parameters, once the first audio block has been decoded, including
-    /// `qmode` and `config_flags` (the `riff_header` / `riff_trailer` / `md5` fields are
+    /// `qmode` and `config_flags` (the `wrapper_header` / `wrapper_trailer` / `md5` fields are
     /// filled in only by [`StreamDecoder::finish`]).
     pub fn info(&self) -> Option<&Info> {
         self.st.info.as_ref()

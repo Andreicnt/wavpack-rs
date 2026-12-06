@@ -128,7 +128,7 @@ plus `SHA256SUMS`. For machines without internet, download on a connected machin
 gh release download v0.1.1 -R Andreicnt/wavpack-rs -p 'wvcrosscheck-*-linux-aarch64.tar.gz' -p SHA256SUMS
 # or: curl -LO https://github.com/Andreicnt/wavpack-rs/releases/download/v0.1.1/wvcrosscheck-v0.1.1-linux-aarch64.tar.gz
 sha256sum -c --ignore-missing SHA256SUMS      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
-scp wvcrosscheck-v0.1.1-linux-aarch64.tar.gz spark:
+scp wvcrosscheck-v0.1.1-linux-aarch64.tar.gz aarch64-host:
 ```
 
 On macOS, a binary copied from elsewhere may need `xattr -d com.apple.quarantine wvcrosscheck`.
@@ -152,7 +152,7 @@ wvcrosscheck [--modes default,high] [--extra-sample N] [--threads N] [--nice]
 | `--report FILE.json` | the per-file report (required); written as files finish |
 | `--summary FILE.md` | the Markdown summary (required); rewritten every 30 s and at the end |
 | `--max-files N`, `--max-gb N` | stop after that many files / gigabytes |
-| `--sample-per-dir N` | at most N files from each directory (a quick survey of a big archive) |
+| `--sample-per-dir N` | at most N files from each directory (a quick survey of a large collection) |
 | `--include-glob G`, `--exclude-glob G` | filter paths (`*` and `?` within a path component, `**` across; a pattern without `/` matches the file name). Repeatable. |
 | `--resume` | keep the records already in `--report` whose path, size and mtime still match, and check only the other files. Stop a long run with Ctrl-C (files in progress are abandoned, not recorded) and continue it later with the same command plus `--resume`. A second Ctrl-C quits at once. |
 | `--all-decodes` | also decode `.wv(C)` when it is byte-identical to `.wv(R)` (by default those two decodes are skipped as they would decode the very same bytes) |
@@ -162,20 +162,20 @@ every 5 seconds. Exit status: 0 = no FATAL, 1 = FATAL found, 130 = interrupted, 
 
 ### Examples
 
-Intel server (x86-64 Linux, run as root over the archive, at low priority; temp space on a
-disk with room for twice the largest file):
+x86-64 Linux server (run as root, at low priority; temp space on a disk with room for twice
+the largest file):
 
 ```sh
 ./wvcrosscheck --nice --threads 2 --modes default,high --extra-sample 20 \
-    --tmp /srv/scratch/wvx --report /root/wvx/nas.json --summary /root/wvx/nas.md \
-    /srv/media/dubbing /srv/media/atmos
+    --tmp /srv/scratch/wvx --report /root/wvx/x86.json --summary /root/wvx/x86.md \
+    /srv/audio/vol1 /srv/audio/vol2
 # later, to continue after a stop:
 ./wvcrosscheck --nice --threads 2 --modes default,high --extra-sample 20 \
-    --tmp /srv/scratch/wvx --report /root/wvx/nas.json --summary /root/wvx/nas.md --resume \
-    /srv/media/dubbing /srv/media/atmos
+    --tmp /srv/scratch/wvx --report /root/wvx/x86.json --summary /root/wvx/x86.md --resume \
+    /srv/audio/vol1 /srv/audio/vol2
 ```
 
-Mac mini M1 and DGX Spark (portable-C libwavpack; more threads):
+Apple M1 and NVIDIA DGX Spark (portable-C libwavpack; more threads):
 
 ```sh
 ./wvcrosscheck --threads 6  --modes default,high,fast,very-high --extra-sample 50 \

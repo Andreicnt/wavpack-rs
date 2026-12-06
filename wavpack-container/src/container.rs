@@ -16,8 +16,9 @@ use std::fs::File;
 
 use crate::io::{read_at_full, read_vec};
 
-/// Container kinds.
+/// Container kinds. Kinds may be added in minor versions (`#[non_exhaustive]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Kind {
     /// Microsoft RIFF/WAVE, including BWF.
     Riff,
@@ -88,8 +89,10 @@ pub fn wvunpack_chunk_alignment(file_format: u8) -> u64 {
     }
 }
 
-/// How the audio bytes map to WavPack samples.
+/// How the audio bytes map to WavPack samples. Formats may be added in minor versions
+/// (`#[non_exhaustive]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SampleFmt {
     /// Integer PCM in `bytes` bytes per sample. 8-bit samples are unsigned (WAV) unless
     /// `signed_bytes` (AIFF); wider ones are always signed.
@@ -118,6 +121,7 @@ pub enum SampleFmt {
 
 /// A chunk found in the file (for reports: the parser does not need all of them).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Chunk {
     /// The chunk id (`?` for non-printable bytes; Wave64 GUIDs as their FourCC or in hex).
     pub id: String,
@@ -127,8 +131,10 @@ pub struct Chunk {
     pub size: u64,
 }
 
-/// A file WavPack can code: where its audio is and how to code it.
-#[derive(Clone, Debug)]
+/// A file WavPack can code: where its audio is and how to code it. Fields may be added in
+/// minor versions (`#[non_exhaustive]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Layout {
     /// The container.
     pub kind: Kind,
@@ -142,12 +148,13 @@ pub struct Layout {
     pub channels: u32,
     /// Channel mask, exactly as the wavpack CLI derives it.
     pub channel_mask: u32,
-    /// valid bits per sample (32 for float, 8 for DSD)
-    pub bits: u32,
-    /// sample rate in Hz (DSD: the 1-bit rate)
-    pub rate: u32,
-    /// the rate given to WavPack (DSD: bytes per second per channel)
-    pub wv_rate: u32,
+    /// Valid bits per sample (32 for float, 8 for DSD); [`wavpack_rs::EncodeConfig::bits_per_sample`].
+    pub bits_per_sample: u32,
+    /// Sample rate in Hz (DSD: the 1-bit rate).
+    pub sample_rate: u32,
+    /// The rate given to WavPack (DSD: bytes per second per channel);
+    /// [`wavpack_rs::EncodeConfig::sample_rate`].
+    pub wavpack_sample_rate: u32,
     /// qmode bits for the encoder ([`wavpack_rs::qmode`]: byte order, signed bytes, DSD
     /// bit order and blocking), as the CLI sets them
     pub qmode: u32,
@@ -195,20 +202,51 @@ impl Layout {
         matches!(self.fmt, SampleFmt::Dsd { .. })
     }
     /// The file has ADM metadata (an `axml` or `chna` chunk).
-    pub fn adm(&self) -> bool {
+    pub fn has_adm(&self) -> bool {
         self.chunks.iter().any(|c| c.id == "axml" || c.id == "chna")
+    }
+    /// The encoder configuration for this audio, as the wavpack CLI sets it up: channels,
+    /// bits and bytes per sample, float, the WavPack rate, channel mask, qmode and file
+    /// format; everything else at [`wavpack_rs::EncodeConfig::new`]'s defaults. The wrapper
+    /// header and trailer (the file's bytes before and after the audio) are left to the
+    /// caller.
+    ///
+    /// ```no_run
+    /// use wavpack_container::{head, parse, Parsed};
+    ///
+    /// let f = wavpack_container::io::open_source("take1.wav".as_ref())?;
+    /// if let Parsed::Audio(l) = parse(&f, f.metadata()?.len(), &head(&f)) {
+    ///     let mut cfg = l.encode_config(wavpack_rs::Mode::High);
+    ///     cfg.wrapper_header = Some(wavpack_container::io::read_vec(&f, 0, l.audio_off as usize)?);
+    /// }
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn encode_config(&self, mode: wavpack_rs::Mode) -> wavpack_rs::EncodeConfig {
+        let mut cfg = wavpack_rs::EncodeConfig::new(
+            self.channels,
+            self.bits_per_sample,
+            self.bytes_per_sample(),
+            self.is_float(),
+            self.wavpack_sample_rate,
+            mode,
+        );
+        cfg.channel_mask = Some(self.channel_mask);
+        cfg.qmode = self.qmode;
+        cfg.file_format = self.kind.file_format();
+        cfg
     }
     /// Duration in seconds.
     pub fn duration(&self) -> f64 {
         if self.is_dsd() {
-            self.frames as f64 * 8.0 / self.rate.max(1) as f64
+            self.frames as f64 * 8.0 / self.sample_rate.max(1) as f64
         } else {
-            self.frames as f64 / self.rate.max(1) as f64
+            self.frames as f64 / self.sample_rate.max(1) as f64
         }
     }
 }
 
 /// Parse result.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Parsed {
     /// A file WavPack can code.
     Audio(Layout),
@@ -464,9 +502,9 @@ fn pcm_layout(kind: Kind, wf: WaveFmt, data_off: u64, declared: u64, len: u64, c
         fmt: wf.fmt,
         channels: wf.channels,
         channel_mask: wf.mask,
-        bits: wf.bits,
-        rate: wf.rate,
-        wv_rate: wf.rate,
+        bits_per_sample: wf.bits,
+        sample_rate: wf.rate,
+        wavpack_sample_rate: wf.rate,
         qmode: 0,
         audio_off: data_off,
         audio_len,
@@ -628,9 +666,9 @@ fn parse_dsf(f: &File, len: u64, chunks: &mut Vec<Chunk>) -> Result<Layout, Stri
         fmt: SampleFmt::Dsd { lsb_first: lsb, dsf_blocks: true },
         channels: nch,
         channel_mask: masks[chan_type as usize - 1],
-        bits: 8,
-        rate,
-        wv_rate: rate.div_ceil(8),
+        bits_per_sample: 8,
+        sample_rate: rate,
+        wavpack_sample_rate: rate.div_ceil(8),
         qmode: if lsb { wavpack_rs::qmode::DSD_LSB_FIRST } else { wavpack_rs::qmode::DSD_MSB_FIRST } | wavpack_rs::qmode::DSD_IN_BLOCKS,
         audio_off: 92,
         audio_len,
@@ -728,9 +766,9 @@ fn parse_dff(f: &File, len: u64, chunks: &mut Vec<Chunk>) -> Result<Layout, Stri
                     fmt: SampleFmt::Dsd { lsb_first: false, dsf_blocks: false },
                     channels: nch,
                     channel_mask: mask,
-                    bits: 8,
-                    rate,
-                    wv_rate: rate.div_ceil(8),
+                    bits_per_sample: 8,
+                    sample_rate: rate,
+                    wavpack_sample_rate: rate.div_ceil(8),
                     qmode: wavpack_rs::qmode::DSD_MSB_FIRST,
                     audio_off: data_off,
                     audio_len,
@@ -880,9 +918,9 @@ fn parse_aiff(f: &File, len: u64, kind: Kind, chunks: &mut Vec<Chunk>) -> Result
                     fmt,
                     channels: n,
                     channel_mask,
-                    bits: if c.float { 32 } else { c.sample_size },
-                    rate: c.rate,
-                    wv_rate: c.rate,
+                    bits_per_sample: if c.float { 32 } else { c.sample_size },
+                    sample_rate: c.rate,
+                    wavpack_sample_rate: c.rate,
                     qmode,
                     audio_off: data_off,
                     audio_len: frames * fb,

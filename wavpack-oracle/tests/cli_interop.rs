@@ -133,7 +133,7 @@ fn cli_wavpack_to_rust_and_rust_to_wvunpack() {
                     let wv = std::fs::read(&wv_path).unwrap();
                     let (d, info) = wavpack_rs::decode(&wv).unwrap_or_else(|e| panic!("{} ch={ch} {opts:?}: {e}", fmt.name()));
                     assert!(first_mismatch(&d, &s).is_none(), "{} ch={ch} n={frames} {opts:?}: PCM differs", fmt.name());
-                    assert_eq!(&info.riff_header[..], &wav[..hdr_len], "{} ch={ch} {opts:?}: RIFF header not recovered", fmt.name());
+                    assert_eq!(&info.wrapper_header[..], &wav[..hdr_len], "{} ch={ch} {opts:?}: RIFF header not recovered", fmt.name());
                     cases += 1;
                 }
 

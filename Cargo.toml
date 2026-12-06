@@ -12,7 +12,7 @@ members = ["wavpack-rs", "wavpack-container", "wavpack-cffi", "wavpack-oracle", 
 
 [workspace.package]
 edition = "2021"
-version = "0.2.0"
+version = "1.0.0"
 
 [profile.release]
 debug = 1

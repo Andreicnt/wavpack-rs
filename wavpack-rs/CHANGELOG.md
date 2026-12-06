@@ -4,6 +4,84 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - unreleased
+
+The first semver-stable release. All crates of the repository are version 1.0.0; the
+published ones (`wavpack-rs`, `wavpack-container`) declare a minimum supported Rust version
+of 1.79. Audio streams are byte-identical to 0.2.0's (and libwavpack 5.8.1's); only where
+an `extra_metadata` entry meets a metadata block boundary did the layout change (see
+*Fixed*).
+
+### Changed (breaking)
+
+wavpack-rs:
+
+- `Error`, `Info`, `EncodeConfig`, `HybridConfig` and `Encoded` are `#[non_exhaustive]`, so
+  that fields and error variants can be added in minor versions. Build an `EncodeConfig`
+  with `EncodeConfig::new(..)` and set fields on it, a `HybridConfig` with the new
+  `HybridConfig::new(bitrate)`; a `match` on `Error` needs a wildcard arm.
+- `Info::riff_header` / `Info::riff_trailer` are now `Info::wrapper_header` /
+  `Info::wrapper_trailer`, the names `EncodeConfig` and `StreamDecoder::wrapper_header()`
+  use (the wrapper of a Wave64, AIFF, DSF or DSDIFF file is not RIFF).
+- `EncodeConfig::channel_ids` is now `EncodeConfig::channel_identities`, as in `Info`.
+- `EncodeConfig::new`'s second parameter is named `bits_per_sample`, like the field.
+
+wavpack-container:
+
+- `Kind` and `SampleFmt` are `#[non_exhaustive]` (formats can be added, e.g. CAF); `Layout`
+  and `Chunk` are `#[non_exhaustive]`.
+- `Layout::bits`, `Layout::rate` and `Layout::wv_rate` are now `bits_per_sample`,
+  `sample_rate` and `wavpack_sample_rate`; `Layout::adm()` is now `Layout::has_adm()`.
+- The `testfiles` feature is documented as test support outside the semver guarantees.
+
+### Added
+
+- `HybridConfig::new(bitrate)`.
+- `Debug` for `StreamEncoder` and `StreamDecoder`; `Clone`, `Debug`, `PartialEq`, `Eq` for
+  `Encoded`; `Clone`, `Debug`, `PartialEq`, `Eq` for `wavpack_container::Parsed`, and
+  `PartialEq`, `Eq` for `Layout`.
+- `wavpack_container::Layout::encode_config(mode)`: the `EncodeConfig` for a parsed file
+  (channels, bits, bytes, float, rate, channel mask, qmode, file format), as the CLI sets
+  it up.
+- Per-family kernel selection, read once per process: `WAVPACK_RS_SIMD_STEREO=0|1`,
+  `WAVPACK_RS_SIMD_SEARCH=0|1`, `WAVPACK_RS_SIMD_MONO=1|fused|0|auto` (see the README,
+  *Kernel selection*). `wavpack_rs::kernel_report()` describes the choices in effect.
+- `wvbench --kernels [secs]`: wavpack-rs alone, once per kernel choice (one child process
+  each), encode and decode tables, so the owner of a CPU can see which kernels pay off
+  there in one run.
+- CI: an MSRV job (Rust 1.79, published crates) and the codec's tests with every
+  per-family kernel override.
+- README: a *Validation* section (real-file cross-checks on x86-64, aarch64 Linux and
+  Apple M1, ARM benchmarks, the synthetic suite, CI).
+
+### Fixed
+
+- aarch64, mono default mode on an NVIDIA DGX Spark: wvbench 0.1.2 measured mono 24-bit
+  default encoding at 103.7 MB/s with NEON against 188.3 MB/s with the scalar code, while on
+  the same machine NEON was faster in mono high mode (168.0 against 146.4) and an Apple M1
+  was faster with NEON in both modes. The only code of a mono default encode that depends on
+  the SIMD setting is the first block's filter choice (a chain of the 5 default passes over
+  the block, and one `log2buffer()`); mono high runs the same NEON chain with 10 passes. The
+  C encoder in the same row was unchanged (118.8 / 118.7 MB/s), and that row is the first
+  timed case of the process, so the most likely cause is the measurement itself: the first
+  case ran on a Cortex-A725 core or during a clock ramp (103.7 / 188.3 is about the
+  A725 / X925 performance ratio) and the process was moved before the C timing. Changes:
+  - wvbench runs about 0.5 s of warm-up work before the first timed case
+    (`WVBENCH_WARMUP_MS`), and `wvbench --kernels` measures every kernel choice in one run
+    (pin it to one core type on big.LITTLE CPUs);
+  - the NEON mono chain kernel no longer builds each pass's `sam` from four dependent
+    single-lane loads (`ldr s` + `ld1 {v.s}[n]`) of 16-byte rows stored one or two steps
+    earlier, on the step-to-step dependency chain (a pattern that store-to-load forwarding
+    handles differently from core to core): it reads only whole rows, at the addresses of
+    earlier 16-byte stores, merged by lane masks; the start-up steps run in a loop of their
+    own; the output lane stays in registers; the weight update is two operations shorter;
+  - a skewed SIMD chain is bounded by the latency of the vector weight update, the scalar
+    fused kernels by throughput, so which is faster depends on the core: the choice (and
+    the pass-by-pass loops) is now measured once per process on a fixed synthetic block
+    (`WAVPACK_RS_SIMD_MONO=auto`, every CPU), with per-family overrides.
+- `extra_metadata`: an entry is never split across metadata blocks unless it alone exceeds
+  one (it could be split at a block boundary before).
+
 ## [0.2.0] - unreleased
 
 ### Added

@@ -2,6 +2,8 @@
 name = "wavpack-rs"
 version.workspace = true
 edition.workspace = true
+# Minimum supported Rust version (checked by the msrv CI job).
+rust-version = "1.79"
 authors = ["Andrei Constantinescu", "Claude (Anthropic)"]
 license = "BSD-3-Clause"
 description = "Pure-Rust port of the WavPack lossless audio codec (bitstream-compatible with libwavpack 5.8.1)"

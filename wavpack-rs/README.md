@@ -68,7 +68,7 @@ let wv = wavpack_rs::encode_with(&pcm, &cfg)?;
 
 let (decoded, info) = wavpack_rs::decode(&wv)?;
 assert_eq!(decoded, pcm);
-assert_eq!(info.riff_header, b"RIFF....WAVE");
+assert_eq!(info.wrapper_header, b"RIFF....WAVE");
 # Ok::<(), wavpack_rs::Error>(())
 ```
 
@@ -91,9 +91,9 @@ use wavpack_rs::{EncodeConfig, HybridConfig, Mode};
 
 let pcm: Vec<i32> = (0..44_100).map(|i| ((i as f64 * 0.02).sin() * 20_000.0) as i32).collect();
 let mut cfg = EncodeConfig::new(1, 16, 2, false, 44_100, Mode::Default);
-cfg.hybrid = Some(HybridConfig {
-    bitrate: 4.0, kbps: false, create_wvc: true, optimize_wvc: false, shaping: None, calc_noise: false,
-});
+let mut hybrid = HybridConfig::new(4.0); // bits per sample
+hybrid.create_wvc = true;
+cfg.hybrid = Some(hybrid);
 let out = wavpack_rs::encode_full(&pcm, &cfg)?;
 let (exact, _) = wavpack_rs::decode_hybrid(&out.wv, out.wvc.as_deref())?;
 assert_eq!(exact, pcm);
@@ -198,6 +198,129 @@ result to `int32_t` (undefined behaviour). x86-64 gives `INT32_MIN`, and wavpack
 reproduces that on every CPU; libwavpack built for aarch64 saturates instead, so there its
 stream differs in that case (the test suite allows exactly this on non-x86-64 hosts).
 
+## Validation
+
+### Real audio files (`wvcrosscheck`)
+
+Every file is encoded by wavpack-rs and by libwavpack, and each `.wv` is decoded both ways.
+The streams of the two encoders are compared byte for byte; every rebuilt file (wrapper
+header + decoded audio + trailer) is compared with the original by whole-file SHA-256.
+
+**x86-64, Intel Core i3-12100** — AVX2 / SSE4.1 kernels, libwavpack 5.8.1 with its x86-64
+assembly, Ubuntu 26.04, wvcrosscheck 0.1.0:
+
+| Run | Material | Modes | Result |
+|---|---|---|---|
+| Sample | 322 production audio files, 245.7 GB, two per folder from two volumes: 5.1 and stereo masters, stems, dialogue, M&E; ADM BW64/RF64 up to 10.7 GB | default and high on every file, `-x4` on 29 | streams byte-identical Rust vs C for every file and mode; every wavpack-rs decode rebuilt the original exactly; 59 records (29 files) `limit` (see below); 2 files unsupported (not audio) |
+| Large files | 13 files over 4 GB, 78 GB | same | same results; 8 of them hit the trailer limit |
+| **Total** | **335 files, 323.7 GB** | | **0 codec mismatches** |
+
+`limit`: for wrapper trailers above 17 MB (here 18–26 MB: Pro Tools `DGDA` and XMP `_PMX`
+chunks after the audio) libwavpack's reader returns only the first 17,000,000 bytes, while wavpack-rs
+rebuilds the file exactly; wvcrosscheck reports these as `limit` (since 0.1.1), not as a
+mismatch. See [Known C-side limits](#known-c-side-limits).
+
+| Compressed / original | Median | p10 | p90 |
+|---|---:|---:|---:|
+| default | 0.440 | 0.236 | 0.590 |
+| high | 0.438 | 0.234 | 0.585 |
+| `-x4` | 0.404 | 0.181 | 0.584 |
+
+| Real-file speed, MB/s, one thread per file (Rust / C) | Encode | Decode |
+|---|---:|---:|
+| default | 141 / 129 | 148 / 136 |
+| high | 111 / 96 | 119 / 97 |
+
+(`-x4` was made 1.7–1.85× faster than C afterwards, in 0.1.2; see [Performance](#performance).)
+
+**aarch64, NVIDIA DGX Spark (GB10: Cortex-X925 + Cortex-A725)** — NEON kernels, libwavpack
+5.8.1 portable C, Ubuntu 24.04, wavpack-rs / wvcrosscheck / test bundle 0.1.2:
+
+* Offline test bundle: 30 of 30 test executables passed, with the NEON kernels and with
+  the scalar code.
+* 205 production audio files, 35.8 GB (RF64 120, RIFF 85; mono 193, stereo 12; 24-bit 201,
+  float32 4; 48 kHz). Default and high on every file, `-x4` on 50: **0 FATAL, 0 stream
+  differences**, 0 limits, 0 unsupported.
+
+| Compressed / original | Median | p10 | p90 |
+|---|---:|---:|---:|
+| default | 0.510 | 0.394 | 0.637 |
+| high | 0.508 | | |
+| `-x4` | 0.500 | | |
+
+| Real-file speed, median MB/s (Rust / C) | Encode | Decode |
+|---|---:|---:|
+| default | 217 / 125 | 214 / 120 |
+| high | 176 | 181 |
+
+**Apple M1** — NEON kernels, libwavpack 5.8.1 portable C, macOS 15.7, test bundle and
+wvcrosscheck 0.1.2:
+
+* Offline test bundle: 30 of 30 test executables passed, with the NEON kernels and with
+  the scalar code.
+* 201 production audio files, 216.9 GB (RF64 31, RIFF 170; 1 ch 159, 2 ch 4, 6 ch 14,
+  8 ch 17, 12 ch 6, 48 ch 1; 24-bit 192, float32 9; 48 kHz; 7 files with ADM metadata,
+  51.8 GB). Default and high on every file, `-x4` on 50: **0 FATAL, 0 stream
+  differences**, 0 unsupported, 0 errors; 48 `limit` records on 21 files (141.1 GB), all
+  wrapper trailers of 23.2–50.7 MB (Pro Tools `DGDA`, XMP `_PMX`), each rebuilt exactly
+  by wavpack-rs; no header or `axml` limits.
+
+| Compressed / original | Median | p10 | p90 |
+|---|---:|---:|---:|
+| default | 0.506 | 0.248 | 0.631 |
+| high | 0.502 | | |
+| `-x4` | 0.496 | | |
+
+| Real-file speed, MB/s, one thread per file (Rust / C) | Encode | Decode |
+|---|---:|---:|
+| default | 155 / 93 | 146 / 66 |
+| high | 125 | 117 |
+
+Trailers over 17 MB occurred in 0 of 205 files of one set and in 21 of 201 files (65% of
+the bytes) of another: in long-form material with Pro Tools metadata they are common, and
+only wavpack-rs restores those files exactly.
+
+### Synthetic benchmark on ARM (`wvbench`, 0.1.2)
+
+Single thread, MB/s of PCM, Rust / C (portable-C libwavpack 5.8.1); output byte-identical.
+
+| Material | Mode | DGX Spark encode | DGX Spark decode | M1 encode | M1 decode |
+|---|---|---:|---:|---:|---:|
+| stereo 24-bit 48 kHz | default | 236.9 / 124.2 | 223.7 / 146.5 | 164.8 / 92.4 | 161.7 / 86.6 |
+| stereo 24-bit 48 kHz | high | 177.4 / 74.4 | 179.6 / 89.2 | 129.4 / 57.6 | 132.5 / 55.4 |
+| 128 ch 24-bit 48 kHz | default | 196.8 / 113.6 | 200.5 / 103.3 | 125.3 / 70.7 | 120.4 / 55.8 |
+
+Parallel blocks (`encode_blocks_par` / `decode_blocks_par`, stereo 24-bit 48 kHz, MB/s
+encode / decode):
+
+| Threads | 1 | 2 | 4 | 6 |
+|---|---:|---:|---:|---:|
+| DGX Spark | 193 / 218 | 291 / 319 | 469 / 560 | 723 / 857 |
+| Apple M1 (4 performance cores) | 146 / 160 | | 380 / 423 | 419 / 384 |
+
+128 channels, 6 threads on the DGX Spark: 978 MB/s decode.
+
+### Synthetic differential suite
+
+The `wavpack-oracle` tests against libwavpack 5.8.1: 4212 decoder streams, 3294 encoder
+configurations, 2160 extra-mode cases, 1520 DSD cases, 1486 hybrid / correction cases,
+600 random configurations, 4000 corrupted streams, a ~1.05 M-pattern float sweep, 360
+command-line interop cases, golden hashes, wrappers and streaming (details in
+[the table above](#byte-identical-to-libwavpack-and-how-that-is-proven)).
+
+### Continuous integration
+
+On every push: the whole suite on x86-64 Linux, aarch64 Linux and Apple Silicon (real
+hardware), each with the SIMD kernels and with the scalar code (`WAVPACK_RS_NO_SIMD=1`);
+the codec's tests with every per-family kernel override; the published crates with the
+minimum supported Rust version; `cargo doc` with warnings as errors.
+
+### Known C-side limits
+
+Behaviour of libwavpack 5.8.1 found during the cross-checks (a trailer cut to
+17,000,000 bytes on decoding, and two others) is written up in
+[docs/upstream-notes.md](https://github.com/Andreicnt/wavpack-rs/blob/main/docs/upstream-notes.md).
+
 ## Performance
 
 Single thread, MB/s of PCM, best of 3 (`cargo run --release -p wavpack-oracle --bin wvbench -- 10`).
@@ -276,6 +399,36 @@ Every SIMD kernel has a scalar twin and must produce bit-identical results; unit
 compare them on random data and state, and the whole differential suite can be run with
 `WAVPACK_RS_NO_SIMD=1`.
 
+### Kernel selection
+
+The kernels form three families, chosen once per process. Any choice gives the same output
+bytes; only the speed differs, so the environment variables below are safe to set:
+
+| Variable | Effect |
+|---|---|
+| `WAVPACK_RS_NO_SIMD=1` | every family scalar (the reference code paths) |
+| `WAVPACK_RS_NO_AVX2=1` | x86-64: SSE4.1 kernels only |
+| `WAVPACK_RS_SIMD_STEREO=0` / `1` | fused stereo decorrelation, encoder and decoder (default on) |
+| `WAVPACK_RS_SIMD_SEARCH=0` / `1` | filter search of the extra modes and the first block: batched candidates, `log2buffer()` (default on) |
+| `WAVPACK_RS_SIMD_MONO=1` / `fused` / `0` / `auto` | a chain of mono passes in the filter search: the skewed SIMD kernel, the scalar fused kernels, or every pass over the block one after the other (default `auto`) |
+
+`auto` for the mono chains measures the three choices once, at first use, on a fixed
+synthetic block (well under a millisecond on current CPUs; separately for chains of up to
+4, 8, 12 and 16 passes) and keeps the fastest for the life of the process. The skewed SIMD
+kernel runs one pass per vector lane, so its speed is bounded by the latency of the vector
+weight update (one step per sample), while the scalar fused kernels are bounded by
+throughput; which one wins depends on the core. With `WAVPACK_RS_NO_SIMD=1`
+the mono chains always run pass by pass.
+
+`wavpack_rs::kernel_report()` describes what a process runs (including the calibration
+timings). To measure every choice on a machine, run the benchmark in kernel mode (wavpack-rs
+only, one child process per choice; on CPUs with big and little cores, pin it to one core
+type, e.g. `taskset -c 0`):
+
+```sh
+cargo run --release -p wavpack-oracle --bin wvbench -- --kernels 2
+```
+
 ## Limitations
 
 * WavPack 3 (and older) streams are not decoded; WavPack 4 and 5 streams (stream versions
@@ -286,8 +439,8 @@ compare them on random data and state, and the whole differential suite can be r
 * No seeking API. Incremental (streaming) encoding and decoding with bounded memory is
   available through `StreamEncoder` / `StreamDecoder`; correction streams are whole-stream
   only.
-* The NEON kernels have been tested under qemu (aarch64 user-mode emulation, golden hashes
-  and SIMD-vs-scalar tests), not yet on real ARM hardware.
+* The NEON kernels are tested in CI on aarch64 Linux and Apple Silicon, and were validated
+  on an NVIDIA DGX Spark and an Apple M1 (see [Validation](#validation)).
 * Byte-identity is with libwavpack 5.8.1 as built for x86-64 by default, and with its
   portable C build when `EncodeConfig::log2_portable` is set (see the quirks above).
 

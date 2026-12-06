@@ -2,6 +2,8 @@
 name = "wavpack-container"
 version.workspace = true
 edition.workspace = true
+# Minimum supported Rust version (checked by the msrv CI job).
+rust-version = "1.79"
 authors = ["Andrei Constantinescu", "Claude (Anthropic)"]
 license = "BSD-3-Clause"
 description = "Audio containers for WavPack: splits WAV/BWF/RF64/BW64/Wave64/AIFF/AIFF-C/DSF/DSDIFF files into wrapper header, audio and trailer the way the wavpack CLI does, and converts audio bytes to and from WavPack samples"
@@ -11,7 +13,7 @@ keywords = ["wavpack", "wav", "aiff", "dsd", "audio"]
 categories = ["multimedia::audio", "parser-implementations"]
 
 [dependencies]
-wavpack-rs = { path = "../wavpack-rs", version = "0.2.0" }
+wavpack-rs = { path = "../wavpack-rs", version = "1.0.0" }
 libc = "0.2"
 
 [features]

@@ -185,17 +185,17 @@ fn describe(rec: &mut serde_json::Map<String, Value>, l: &Layout) {
     rec.insert("format_tag".into(), json!(format!("0x{:04x}", l.format_tag)));
     rec.insert("channels".into(), json!(l.channels));
     rec.insert("channel_mask".into(), json!(format!("0x{:x}", l.channel_mask)));
-    rec.insert("bits".into(), json!(l.bits));
+    rec.insert("bits".into(), json!(l.bits_per_sample));
     rec.insert("bytes_per_sample".into(), json!(l.bytes_per_sample()));
     rec.insert("float".into(), json!(l.is_float()));
     rec.insert("dsd".into(), json!(l.is_dsd()));
-    rec.insert("rate".into(), json!(l.rate));
+    rec.insert("rate".into(), json!(l.sample_rate));
     rec.insert("frames".into(), json!(l.frames));
     rec.insert("duration_s".into(), json!(round3(l.duration())));
     rec.insert("header_bytes".into(), json!(l.audio_off));
     rec.insert("audio_bytes".into(), json!(l.audio_len));
     rec.insert("trailer_bytes".into(), json!(l.trailer_len()));
-    rec.insert("adm".into(), json!(l.adm()));
+    rec.insert("adm".into(), json!(l.has_adm()));
     rec.insert("chunks".into(), chunks_json(&l.chunks));
     rec.insert("notes".into(), json!(l.notes));
 }
@@ -249,7 +249,7 @@ fn run_modes(ctx: &Ctx, path: &Path, f: &File, l: &Layout, modes: &[ModeSpec], r
                     full_bits = true;
                     rec.insert(
                         "valid_bits_padding".into(),
-                        json!(format!("{} valid bits declared but the low bits are not zero: coded as {}-bit", l.bits, l.bytes_per_sample() * 8)),
+                        json!(format!("{} valid bits declared but the low bits are not zero: coded as {}-bit", l.bits_per_sample, l.bytes_per_sample() * 8)),
                     );
                 }
             }
@@ -274,16 +274,11 @@ enum ModeRun {
 /// The configuration of a mode, without the wrapper header and trailer (the caller moves
 /// them in).
 fn encode_config(l: &Layout, m: &ModeSpec, ext: &str, full_bits: bool, log2_portable: bool) -> EncodeConfig {
-    let (bits, bytes, float) = match l.fmt {
-        SampleFmt::Pcm { bytes, .. } => (if full_bits { bytes * 8 } else { l.bits }, bytes, false),
-        SampleFmt::Float32 { .. } => (32, 4, true),
-        SampleFmt::Dsd { .. } => (8, 1, false),
-    };
-    let mut cfg = EncodeConfig::new(l.channels, bits, bytes, float, l.wv_rate, m.mode);
+    let mut cfg = l.encode_config(m.mode);
+    if full_bits && matches!(l.fmt, SampleFmt::Pcm { .. }) {
+        cfg.bits_per_sample = cfg.bytes_per_sample * 8;
+    }
     cfg.extra = m.extra;
-    cfg.channel_mask = Some(l.channel_mask);
-    cfg.qmode = l.qmode;
-    cfg.file_format = l.kind.file_format();
     cfg.file_extension = Some(ext.to_string());
     cfg.log2_portable = log2_portable;
     cfg
@@ -311,7 +306,7 @@ fn run_mode(ctx: &Ctx, f: &File, l: &Layout, m: &ModeSpec, cfg: &EncodeConfig, f
         h.update(header);
     }
     let pad_mask: i32 = match l.fmt {
-        SampleFmt::Pcm { bytes, .. } if !full_bits && l.bits < bytes * 8 => ((1u64 << (bytes * 8 - l.bits)) - 1) as i32,
+        SampleFmt::Pcm { bytes, .. } if !full_bits && l.bits_per_sample < bytes * 8 => ((1u64 << (bytes * 8 - l.bits_per_sample)) - 1) as i32,
         _ => 0,
     };
     let mut renc = StreamEncoder::new(cfg, l.frames).map_err(|e| format!("wavpack-rs encoder: {e}"))?;
@@ -589,7 +584,7 @@ fn significant_bits(f: &File, l: &Layout, index: u64, frames: u64, full_bits: bo
     let b = io::read_vec(f, l.audio_off + index * fb, (frames * fb) as usize).ok()?;
     let mut s = Vec::new();
     pcm::to_samples(l.fmt, l.channels as usize, &b, &mut s);
-    let shift = if full_bits { 0 } else { l.bytes_per_sample() * 8 - l.bits };
+    let shift = if full_bits { 0 } else { l.bytes_per_sample() * 8 - l.bits_per_sample };
     let max = s.iter().map(|&v| (v >> shift).unsigned_abs()).max().unwrap_or(0);
     Some(32 - max.leading_zeros())
 }
@@ -748,9 +743,9 @@ fn decode_rust(stream: &File, slen: u64, l: &Layout, src: &File, pieces: &[u64])
     let info = dec.finish().map_err(|e| format!("wavpack-rs decoder: {e}"))?;
     secs += t.elapsed().as_secs_f64();
     if !header_done {
-        rb.v.update(&info.riff_header);
+        rb.v.update(&info.wrapper_header);
     }
-    rb.v.update(&info.riff_trailer);
+    rb.v.update(&info.wrapper_trailer);
     let (sha, len, first_diff) = rb.finish()?;
     Ok(DecodeOut { sha, len, first_diff, secs })
 }

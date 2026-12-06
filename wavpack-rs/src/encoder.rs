@@ -47,8 +47,10 @@ pub enum Mode {
 ///
 /// The main stream is then lossy at roughly the given bitrate; with `create_wvc` a
 /// correction stream is produced as well, and main + correction decode losslessly
-/// (see [`crate::encode_full`] and [`crate::decode_hybrid`]).
+/// (see [`crate::encode_full`] and [`crate::decode_hybrid`]). Start from
+/// [`HybridConfig::new`]; fields may be added in minor versions (`#[non_exhaustive]`).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct HybridConfig {
     /// bits per sample (e.g. 3.0) or kbps if `kbps` is set
     pub bitrate: f32,
@@ -64,8 +66,27 @@ pub struct HybridConfig {
     pub calc_noise: bool,
 }
 
+impl HybridConfig {
+    /// Hybrid mode at `bitrate` bits per sample (e.g. `3.0`), with libwavpack's defaults for
+    /// the rest: no correction stream, default (dynamic) noise shaping, no noise statistics.
+    /// Set [`HybridConfig::kbps`] to give the rate in kilobits per second instead.
+    ///
+    /// ```
+    /// let mut h = wavpack_rs::HybridConfig::new(3.0);
+    /// h.create_wvc = true;
+    /// assert!(!h.kbps && h.shaping.is_none());
+    /// ```
+    pub fn new(bitrate: f32) -> Self {
+        HybridConfig { bitrate, kbps: false, create_wvc: false, optimize_wvc: false, shaping: None, calc_noise: false }
+    }
+}
+
 /// Full encoder configuration (the relevant parts of WavpackConfig).
+///
+/// Start from [`EncodeConfig::new`] and set the fields that differ from libwavpack's
+/// defaults; fields may be added in minor versions (`#[non_exhaustive]`).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct EncodeConfig {
     /// Number of interleaved channels (1..=4096).
     pub channels: u32,
@@ -87,7 +108,7 @@ pub struct EncodeConfig {
     /// 0 (all channels "unassigned") for more channels.
     pub channel_mask: Option<u32>,
     /// Channel identities for channels not covered by the mask (WavPack 5 extension).
-    pub channel_ids: Option<Vec<u8>>,
+    pub channel_identities: Option<Vec<u8>>,
     /// Encode unassigned channels in stereo pairs (CONFIG_PAIR_UNDEF_CHANS).
     pub pair_undef_chans: bool,
     /// Custom samples per block (16..=131072), None = libwavpack default.
@@ -182,17 +203,17 @@ impl EncodeConfig {
     /// assert_eq!(cfg.effective_channel_mask(), 0x3);
     /// assert!(cfg.hybrid.is_none());
     /// ```
-    pub fn new(channels: u32, bits: u32, bytes_per_sample: u32, float: bool, sample_rate: u32, mode: Mode) -> Self {
+    pub fn new(channels: u32, bits_per_sample: u32, bytes_per_sample: u32, float: bool, sample_rate: u32, mode: Mode) -> Self {
         EncodeConfig {
             channels,
-            bits_per_sample: bits,
+            bits_per_sample,
             bytes_per_sample,
             float,
             sample_rate,
             mode,
             extra: 0,
             channel_mask: None,
-            channel_ids: None,
+            channel_identities: None,
             pair_undef_chans: false,
             block_samples: None,
             joint_stereo: None,
@@ -304,6 +325,10 @@ static STEREO_PAIRS: [(u32, u32); 18] = [
 ];
 
 /// Output of a full encode: the .wv stream and (for hybrid with create_wvc) the .wvc stream.
+///
+/// Fields may be added in minor versions (`#[non_exhaustive]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Encoded {
     /// The main (`.wv`) stream.
     pub wv: Vec<u8>,
@@ -407,6 +432,16 @@ pub struct StreamEncoder {
     head: Vec<u8>,
     total_frames: u64,
     fed_frames: u64,
+}
+
+impl std::fmt::Debug for StreamEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamEncoder")
+            .field("channels", &self.cfg.channels)
+            .field("total_frames", &self.total_frames)
+            .field("frames_written", &self.fed_frames)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StreamEncoder {
@@ -701,7 +736,7 @@ fn prepare(cfg: &EncodeConfig, total_samples: i64, out: &mut Vec<u8>) -> Result<
     let channel_mask_cfg = chan_mask;
     let mut chan_ids: Vec<u8> = Vec::new();
     let mut channel_identities: Option<Vec<u8>> = None;
-    if let Some(ids) = &cfg.channel_ids {
+    if let Some(ids) = &cfg.channel_identities {
         let ids: Vec<u8> = ids.iter().copied().take_while(|&c| c != 0).collect();
         if ids.len() > num_chans {
             return Err(Error::InvalidConfig("chan_ids longer than num channels"));

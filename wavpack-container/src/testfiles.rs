@@ -5,6 +5,9 @@
 //! AIFF-C, DSF and DSDIFF files with audio-like content, and [`corpus`], a set of small
 //! files covering the formats, odd layouts and broken files. Used by the tests of
 //! wvcrosscheck and of applications built on this crate.
+//!
+//! Test support: the builders' signatures and the corpus may change in minor versions (this
+//! module is outside the semver guarantees of the rest of the crate).
 
 /// A tiny deterministic pseudo-random generator (64-bit LCG).
 pub struct Lcg(pub u64);
@@ -320,7 +323,7 @@ pub fn aiff(ctype: Option<&[u8; 4]>, ch: u16, sample_size: u16, rate: u32, data:
     let mut ssnd = Vec::new();
     be32(&mut ssnd, offset);
     be32(&mut ssnd, 0);
-    ssnd.extend(std::iter::repeat_n(0xa5u8, offset as usize));
+    ssnd.resize(ssnd.len() + offset as usize, 0xa5);
     ssnd.extend_from_slice(data);
     aiff_chunk(&mut v, b"SSND", &ssnd);
     v.extend_from_slice(trailer);
