@@ -322,7 +322,8 @@ enum Seed {
 /// continues there.) `tmp` is scratch of the same size.
 fn chain(buf: &mut [i32], tmp: &mut [i32], n: usize, stereo: bool, stages: &mut [DecorrPass], seed: Seed) {
     let s = if stereo { 2 } else { 1 };
-    let len = n.min(SEED_LEN);
+    // (mono without SIMD: every stage over the whole block, one at a time, is faster)
+    let len = if stereo || crate::simd::search_kernels() { n.min(SEED_LEN) } else { n };
     let mut run = [DecorrPass::default(); MAX_NTERMS];
     for (j, st) in stages.iter_mut().enumerate() {
         let mut dp;
@@ -640,7 +641,7 @@ fn recurse_mono(ps: &mut PackStream, ctx: &PackCtx, info: &mut ExtraInfo, depth:
         nc += 1;
     }
     let cands = &cands[..nc];
-    let batched = n >= MIN_BATCH;
+    let batched = n >= MIN_BATCH && crate::simd::search_kernels();
     let mut res = [CandResult::default(); 18];
     if batched {
         info.batch.run(&info.sampleptrs[depth][..n], n, false, cands, depth, info.log_limit, &mut res);
@@ -1437,7 +1438,7 @@ fn recurse_stereo(ps: &mut PackStream, ctx: &PackCtx, info: &mut ExtraInfo, dept
         nc += 1;
     }
     let cands = &cands[..nc];
-    let batched = n >= MIN_BATCH;
+    let batched = n >= MIN_BATCH && crate::simd::search_kernels();
     let mut res = [CandResult::default(); 22];
     if batched {
         info.batch.run(&info.sampleptrs[depth][..n * 2], n, true, cands, depth, info.log_limit, &mut res);

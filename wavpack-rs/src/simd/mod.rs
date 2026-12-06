@@ -173,6 +173,13 @@ pub fn search_body(lanes: &mut crate::search::Lanes, body: &mut crate::search::B
     false
 }
 
+/// Whether the batched filter search and the fused mono chains have SIMD kernels here (the
+/// scalar fallbacks are slower than running the C loops one candidate / pass at a time).
+#[inline]
+pub fn search_kernels() -> bool {
+    level() != Level::Scalar
+}
+
 /// The mono passes `passes` (in the C ring layout of a pass starting at `buf[0]`) over `buf`
 /// in place, one after the other, as `crate::decorr::decorr_mono_buffer` computes them (the
 /// passes' final state is not kept). Returns false (doing nothing) when no SIMD kernel
