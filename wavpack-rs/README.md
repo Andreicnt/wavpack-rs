@@ -222,6 +222,28 @@ Output was byte-identical in every case.
 | 128 ch 24-bit 48 kHz | default | 87.0 | 81.8 | 87.8 | 89.0 | 0.828 |
 | 128 ch 24-bit 48 kHz | high | 71.1 | 64.3 | 67.6 | 67.4 | 0.826 |
 
+Extra modes (`WVBENCH_MODES=x4,x6 cargo run --release -p wavpack-oracle --bin wvbench -- 4`:
+default mode plus `-x4` / `-x6`,
+same CPU, same C library; output byte-identical in every case). The AVX2 column is the
+default on this CPU; SSE4.1 is `WAVPACK_RS_NO_AVX2=1`, scalar `WAVPACK_RS_NO_SIMD=1`:
+
+| Material | Extra | Encode Rust AVX2 | Rust SSE4.1 | Rust scalar | Encode C | AVX2 / C |
+|---|---|---:|---:|---:|---:|---:|
+| mono 24-bit 48 kHz | -x4 | 11.9 | 8.7 | 6.7 | 6.9 | ×1.72 |
+| mono 24-bit 48 kHz | -x6 | 5.3 | 3.4 | 2.4 | 2.6 | ×2.04 |
+| stereo 16-bit 44.1 kHz | -x4 | 7.8 | 5.2 | 3.8 | 4.3 | ×1.81 |
+| stereo 16-bit 44.1 kHz | -x6 | 2.9 | 1.5 | 1.1 | 1.2 | ×2.42 |
+| stereo 24-bit 48 kHz | -x4 | 12.2 | 8.0 | 6.8 | 6.6 | ×1.85 |
+| stereo 24-bit 48 kHz | -x6 | 4.5 | 2.3 | 1.9 | 1.9 | ×2.37 |
+| 5.1 24-bit 48 kHz | -x4 | 9.2 | 6.7 | 5.2 | 5.4 | ×1.70 |
+| 5.1 24-bit 48 kHz | -x6 | 4.8 | 3.0 | 2.2 | 2.3 | ×2.09 |
+| stereo float32 48 kHz | -x4 | 14.8 | 9.7 | 8.3 | 8.2 | ×1.80 |
+| stereo float32 48 kHz | -x6 | 5.6 | 2.9 | 2.5 | 2.5 | ×2.24 |
+| stereo 24-bit 192 kHz | -x4 | 10.4 | 6.9 | 5.8 | 5.7 | ×1.82 |
+| stereo 24-bit 192 kHz | -x6 | 3.8 | 1.9 | 1.7 | 1.7 | ×2.24 |
+| 128 ch 24-bit 48 kHz | -x4 | 7.8 | 5.9 | 4.6 | 4.7 | ×1.66 |
+| 128 ch 24-bit 48 kHz | -x6 | 4.1 | 2.7 | 1.9 | 2.0 | ×2.05 |
+
 Parallel scaling of `encode_blocks_par` / `decode_blocks_par` on the same CPU (6 cores,
 `cargo run --release -p wavpack-rs --example par`), stereo 24-bit 48 kHz in 1 s chunks:
 1 thread 90 / 114 MB/s (encode / decode), 6 threads 475 / 549 MB/s (x5.3 / x4.8).

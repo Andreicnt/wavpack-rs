@@ -20,6 +20,10 @@ All notable changes to this project are documented here. The format follows
   - `log2buffer()` is an SSE4.1 / AVX2 / NEON kernel (same limit semantics);
   - backward passes run on the fast forward loops (over a reversed copy);
   - the search buffers are kept in the encoder and reused (no allocations per block).
+  Single thread on an i5-8500B, against libwavpack with its x86-64 assembly: `-x4`
+  1.7..1.85 times, `-x6` 2.0..2.4 times the C speed (it was 0.95..1.0); SSE4.1 only about
+  1.2..1.3 times; without SIMD unchanged (the search then runs the C order of loops).
+  Default and high modes are unchanged.
 - x86-64: AVX2 is detected at run time (`WAVPACK_RS_NO_AVX2=1` limits the kernels to
   SSE4.1, for testing); AVX2 kernels are used for the filter search only.
 
