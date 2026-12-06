@@ -83,6 +83,6 @@ jobs:
       - name: Rust (stable)
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: cargo doc (warnings are errors)
-        run: cargo doc --no-deps -p wavpack-rs
+        run: cargo doc --no-deps -p wavpack-rs -p wavpack-container --features wavpack-container/testfiles
         env:
           RUSTDOCFLAGS: "-D warnings"

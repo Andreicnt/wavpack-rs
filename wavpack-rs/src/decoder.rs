@@ -246,8 +246,10 @@ impl State {
                     dsd: flags & DSD_FLAG != 0,
                     hybrid: is_hybrid,
                     lossless: !is_hybrid || self.have_wvc,
-                    config_flags: 0,
-                    qmode: 0,
+                    // as stored in the first block (finish() takes them again, with the
+                    // MD5 sum, which comes at the end)
+                    config_flags: ctx.config_flags,
+                    qmode: ctx.qmode,
                     md5: None,
                     riff_header: Vec::new(),
                     riff_trailer: Vec::new(),
@@ -382,9 +384,9 @@ impl StreamDecoder {
         StreamDecoder { st: State::new(false), buf: Vec::new(), pos: 0, tags: false }
     }
 
-    /// The stream parameters, once the first audio block has been decoded (the
-    /// `riff_header` / `riff_trailer` / `md5` fields are filled in only by
-    /// [`StreamDecoder::finish`]).
+    /// The stream parameters, once the first audio block has been decoded, including
+    /// `qmode` and `config_flags` (the `riff_header` / `riff_trailer` / `md5` fields are
+    /// filled in only by [`StreamDecoder::finish`]).
     pub fn info(&self) -> Option<&Info> {
         self.st.info.as_ref()
     }

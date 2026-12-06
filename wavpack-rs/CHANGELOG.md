@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - unreleased
+
+### Added
+
+- `EncodeConfig::extra_metadata`: application sub-blocks (ids `0x30..=0x3e`, i.e.
+  `ID_OPTIONAL_DATA` and outside libwavpack's ids) stored right after the wrapper header;
+  every decoder skips them. Empty by default (the stream is then exactly libwavpack's). A new
+  public field: code that builds `EncodeConfig` with a struct literal must add it.
+- `StreamEncoder::set_md5()`: the MD5 sum known only after the last sample
+  (`WavpackStoreMD5Sum()`); byte-identical to giving it up front.
+- `StreamDecoder::set_max_leading_metadata_blocks()`: read streams whose wrapper header
+  needs more than libwavpack's 17 metadata-only blocks (about 17 MB).
+- New crate `wavpack-container`: the container parser of wvcrosscheck as a library (WAV,
+  BWF, RF64, BW64, Wave64, DSF, DSDIFF), plus **AIFF and AIFF-C** (`NONE`, `sowt`, `fl32`, as
+  `cli/aiff.c`: big-endian and signed 8-bit samples, `QMODE_BIG_ENDIAN` /
+  `QMODE_SIGNED_BYTES`, `WP_FORMAT_AIF`), sample conversions both ways, read-only I/O
+  helpers, and synthetic test files (feature `testfiles`).
+- New crate `wavpack-cffi`: wvcrosscheck's libwavpack build (from `WAVPACK_SRC`, now also
+  `WAVPACK_STATIC_LIB_DIR`, or the system library) and streaming bindings, shared.
+- Tests: `extra_metadata` skipped by libwavpack and wavpack-rs (samples, wrapper, MD5;
+  small and multi-block headers; invalid ids refused), `set_md5` against libwavpack, the
+  leading-metadata limit; wvcrosscheck's corpus now has AIFF / AIFF-C files (16-bit, signed
+  8-bit, 20-in-24-bit with an `SSND` offset, 5.1 24-bit, `sowt`, `fl32`, `ulaw` refused)
+  whose streams must be byte-identical to libwavpack's.
+
+### Changed
+
+- `StreamDecoder::info()` now has `qmode` and `config_flags` as soon as the first audio
+  block is decoded (they were filled in only by `finish()`).
+- wvcrosscheck uses both new crates and checks AIFF / AIFF-C files too.
+
 ## [0.1.2] - unreleased
 
 ### Changed

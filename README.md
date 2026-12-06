@@ -7,8 +7,10 @@ and as fast as or faster than its hand-written x86-64 assembly.
 | Crate | What it is |
 |---|---|
 | [`wavpack-rs`](wavpack-rs/) | The codec: lossless int/float PCM, high/extra modes, DSD, hybrid + `.wvc`, up to 4096 channels; SSE4.1 / AVX2 / NEON kernels with a scalar fallback; block-parallel API. No C, no dependencies. |
+| [`wavpack-container`](wavpack-container/) | Audio containers: WAV/BWF, RF64/BW64, Wave64, AIFF/AIFF-C, DSF/DSDIFF split into wrapper header + audio + trailer exactly as the `wavpack` CLI does (header and trailer stored verbatim, so every byte comes back), sample conversions both ways, synthetic test files. Pure Rust. |
+| [`wavpack-cffi`](wavpack-cffi/) | Minimal streaming bindings to libwavpack 5.8.1 (C), compiled from source and linked statically, for cross-checks. |
 | [`wavpack-oracle`](wavpack-oracle/) | Test-only: differential tests against libwavpack (C) — every stream must be byte-identical. |
-| [`wvcrosscheck`](wvcrosscheck/) | Test tool: runs Rust↔C encode/decode over real audio files (WAV, BWF/BW64/ADM, RF64, W64, DSF, DFF) and proves every rebuilt file is identical to the original. |
+| [`wvcrosscheck`](wvcrosscheck/) | Test tool: runs Rust↔C encode/decode over real audio files (WAV, BWF/BW64/ADM, RF64, W64, AIFF/AIFF-C, DSF, DFF) and proves every rebuilt file is identical to the original. |
 
 ```sh
 cargo test --release                        # needs libwavpack 5.8.1 for the oracle tests

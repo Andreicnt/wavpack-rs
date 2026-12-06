@@ -26,8 +26,10 @@ wrappers do not pile up in the heaps of the worker threads: three threads over f
 `O_NOATIME` on Linux when permitted; nothing is ever written next to it).
 
 Formats: RIFF/WAVE and BWF (`.wav`, `.bwf`), RF64 and BW64 (`ds64`, > 4 GB), Sony Wave64
-(`.w64`), DSF and DSDIFF (`.dsf`, `.dff`; DSD), plus any file whose first bytes are one of
-these containers. 8/16/24/32-bit integer PCM (including `WAVE_FORMAT_EXTENSIBLE` with fewer
+(`.w64`), AIFF and AIFF-C (`.aif`, `.aiff`, `.aifc`; `NONE`, `sowt`, `fl32`), DSF and
+DSDIFF (`.dsf`, `.dff`; DSD), plus any file whose first bytes are one of these containers.
+The parser is the [wavpack-container](../wavpack-container) crate; libwavpack is linked by
+[wavpack-cffi](../wavpack-cffi). 8/16/24/32-bit integer PCM (including `WAVE_FORMAT_EXTENSIBLE` with fewer
 valid bits) and 32-bit float. `bext`, `iXML`, `axml` (ADM), `chna`, `dbmd`, `cue `,
 `LIST`, `JUNK`, unknown chunks, odd sizes and garbage are carried verbatim. `.wv` files are
 listed in the report but not checked. Compressed formats in WAV (MP3, ADPCM, ...), 64-bit
@@ -101,7 +103,10 @@ target/release/wvcrosscheck --version    # libwavpack: 5.8.1 (static, ...), x86-
 
 This works the same on x86-64 Linux, aarch64 Linux (e.g. NVIDIA DGX Spark) and macOS.
 
-**System library (dynamic).** Without `WAVPACK_SRC` the installed libwavpack is found with
+**Static library.** Without `WAVPACK_SRC`, `WAVPACK_STATIC_LIB_DIR=/prefix/lib` links the
+`libwavpack.a` there (as built by `ci/build-libwavpack.sh`).
+
+**System library (dynamic).** Without either, the installed libwavpack is found with
 `pkg-config` (Homebrew's `/opt/homebrew/lib` and `/usr/local/lib` are tried too):
 
 ```sh
@@ -215,7 +220,7 @@ decoder reads the temporary `.wv` through its reader callbacks, so its time incl
 ## How the file is stored (and how this differs from the wavpack CLI)
 
 Like the CLI: the header and the trailer are stored as `ID_RIFF_HEADER` /
-`ID_RIFF_TRAILER` (WAV, RF64, BW64) or `ID_ALT_HEADER` / `ID_ALT_TRAILER` (Wave64, DSF,
+`ID_RIFF_TRAILER` (WAV, RF64, BW64) or `ID_ALT_HEADER` / `ID_ALT_TRAILER` (Wave64, AIFF, DSF,
 DSDIFF, with the file format and extension stored as by `WavpackSetFileInformation()`), the
 channel mask is the one the CLI derives, DSF data is de-blocked and LSB-first bytes are
 bit-reversed, 8-bit samples are converted from unsigned. Deliberate differences, all so
@@ -235,9 +240,11 @@ that every byte of any file comes back:
 
 ## Tests
 
-* `cargo test --release -p wvcrosscheck`: writes WAV/BWF/RF64/BW64 (incl. 20-in-24-bit
-  with and without zero padding, 8-bit, float, odd chunks, a very quiet file on which the
-  two `log2buffer()` versions differ), Wave64, DSF (LSB and MSB first, partial last block,
+* `cargo test --release -p wvcrosscheck`: writes (with `wavpack_container::testfiles`)
+  WAV/BWF/RF64/BW64 (incl. 20-in-24-bit with and without zero padding, 8-bit, float, odd
+  chunks, a non-zero pad byte, a very quiet file on which the two `log2buffer()` versions
+  differ), Wave64, AIFF / AIFF-C (big-endian 16-bit, signed 8-bit, 20-in-24-bit with an
+  `SSND` offset, 5.1 24-bit, `sowt`, `fl32`; `ulaw` unsupported), DSF (LSB and MSB first, partial last block,
   ID3 metadata) and DSDIFF (stereo, 5.1, DST) files by hand plus broken ones, runs the
   binary and checks the report (0 FATAL, statuses, identical streams, empty temp
   directory, `--resume`); a WAV with a 20 MB chunk after the audio must be a `limit` with
