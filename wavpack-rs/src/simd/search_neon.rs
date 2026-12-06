@@ -313,6 +313,14 @@ pub fn mono_chain(buf: &mut [i32], passes: &[crate::utils::DecorrPass]) -> bool 
 /// The skewed chain kernel of `search_x86::mono_chain_avx2`: at step `u`, lane (pass) `j`
 /// works on sample `u - j`, its input being lane `j - 1`'s output of the previous step.
 ///
+/// Everything on the step-to-step recurrence stays in registers or goes through memory as
+/// whole vectors: the lanes' inputs are stored as one 16-byte row per step, and `sam` of a
+/// lane with term 1..=8 comes from a full 16-byte load of the row `term` steps back, merged
+/// by lane masks (one load and one `bsl` per distinct term of the vector). Lane-by-lane
+/// inserts (`ld1 {v.s}[n]`) would chain four loads per vector and per step, each waiting
+/// for a store of the previous steps. The first `K - 1` steps (lanes not started yet) run
+/// in a loop of their own, so the main loop carries no start-up selects.
+///
 /// # Safety
 /// NEON (aarch64 baseline); `passes` as checked by `mono_chain` (`4 * V` lanes).
 #[target_feature(enable = "neon")]
@@ -325,7 +333,7 @@ unsafe fn mono_chain4<const V: usize>(buf: &mut [i32], passes: &[crate::utils::D
     // each lane's starting history (its input at samples q < 0)
     let mut ring = [0i32; ROWS * 16];
     let mut pro = [0i32; 16 * 16];
-    let (mut w, mut delta, mut tau, mut kind) = ([0i32; 16], [0i32; 16], [1usize; 16], [0i32; 16]);
+    let (mut w, mut delta, mut kind) = ([0i32; 16], [0i32; 16], [0i32; 16]);
     let hist = |p: &crate::utils::DecorrPass, q: i32| -> i32 {
         match p.term {
             17 | 18 if q >= -2 => p.samples_a[(-1 - q) as usize],
@@ -333,12 +341,26 @@ unsafe fn mono_chain4<const V: usize>(buf: &mut [i32], passes: &[crate::utils::D
             _ => 0,
         }
     };
+    // per vector: the distinct terms 1..=8 of its lanes, each with its lane mask
+    let mut taus = [[(0usize, [0u32; 4]); 4]; V];
+    let mut ntaus = [0usize; V];
     for (j, p) in passes.iter().enumerate() {
         w[j] = p.weight_a;
         delta[j] = p.delta;
         match p.term {
             17 | 18 => kind[j] = p.term,
-            t => tau[j] = t as usize,
+            t => {
+                let (v, t) = (j / 4, t as usize);
+                let slot = match taus[v][..ntaus[v]].iter().position(|e| e.0 == t) {
+                    Some(s) => s,
+                    None => {
+                        ntaus[v] += 1;
+                        ntaus[v] - 1
+                    }
+                };
+                taus[v][slot].0 = t;
+                taus[v][slot].1[j % 4] = u32::MAX;
+            }
         }
         for u in -8..k as i32 - 1 {
             let q = u - j as i32;
@@ -354,71 +376,95 @@ unsafe fn mono_chain4<const V: usize>(buf: &mut [i32], passes: &[crate::utils::D
     }
     let z = vdupq_n_s32(0);
     let zu = vdupq_n_u32(0);
-    let (mut wv, mut dv, mut m17, mut m18, mut lane_no) = ([z; V], [z; V], [zu; V], [zu; V], [z; V]);
+    let (mut wv, mut dv, mut ndv, mut m17, mut m18, mut lane_no) = ([z; V], [z; V], [z; V], [zu; V], [zu; V], [z; V]);
+    let mut tmask = [[zu; 4]; V];
     let mut has = [false; V];
     for v in 0..V {
         wv[v] = vld1q_s32(w[v * 4..v * 4 + 4].as_ptr());
         dv[v] = vld1q_s32(delta[v * 4..v * 4 + 4].as_ptr());
+        ndv[v] = vnegq_s32(dv[v]);
         let n = [(v * 4) as i32, (v * 4 + 1) as i32, (v * 4 + 2) as i32, (v * 4 + 3) as i32];
         lane_no[v] = vld1q_s32(n.as_ptr());
         let kd = vld1q_s32(kind[v * 4..v * 4 + 4].as_ptr());
         m17[v] = vceqq_s32(kd, vdupq_n_s32(17));
         m18[v] = vceqq_s32(kd, vdupq_n_s32(18));
         has[v] = kind[v * 4..v * 4 + 4].iter().any(|&k| k != 0);
+        for t in 0..ntaus[v] {
+            tmask[v][t] = vld1q_u32(taus[v][t].1.as_ptr());
+        }
     }
-    let last = k - 1;
-    let mut outs = [0i32; 16];
+    // the output: lane `last_l` of vector `last_v`, moved to lane 0 by a byte shuffle
+    let (last_v, last_l) = ((k - 1) / 4, (k - 1) % 4);
+    let sel: [u8; 16] = std::array::from_fn(|b| (last_l * 4 + b % 4) as u8);
+    let sel = vld1q_u8(sel.as_ptr());
     let mut res = [z; V];
-    for u in 0..len + k - 1 {
-        // this step's lane inputs: the new sample, then the previous step's outputs
-        let x0 = vdupq_n_s32(if u < len { buf[u] } else { 0 });
-        let mut xin = [z; V];
-        for v in 0..V {
-            let lower = if v == 0 { x0 } else { res[v - 1] };
-            xin[v] = vextq_s32::<3>(lower, res[v]);
-        }
-        let prologue = u + 1 < k;
-        let step = vdupq_n_s32(u as i32);
-        if prologue {
-            // lanes not started yet (lane > u): inputs from the starting history
+    let steps = len + k - 1;
+
+    // One step `u`; `$pro`: lanes above `u` have not started (their inputs come from their
+    // starting history and their weights stay).
+    macro_rules! step {
+        ($u:expr, $pro:expr) => {{
+            let u: usize = $u;
+            // this step's lane inputs: the new sample, then the previous step's outputs
+            let x0 = vdupq_n_s32(if u < len { buf[u] } else { 0 });
+            let mut xin = [z; V];
             for v in 0..V {
-                let h = vld1q_s32(pro[u * 16 + v * 4..u * 16 + v * 4 + 4].as_ptr());
-                xin[v] = vbslq_s32(vcgtq_s32(lane_no[v], step), h, xin[v]);
+                let lower = if v == 0 { x0 } else { res[v - 1] };
+                xin[v] = vextq_s32::<3>(lower, res[v]);
             }
-        }
-        let row = (u % ROWS) * width;
-        let prev = ((u + ROWS - 1) % ROWS) * width;
-        let prev2 = ((u + ROWS - 2) % ROWS) * width;
-        for v in 0..V {
-            let mut a = [0i32; 4];
-            for (jj, av) in a.iter_mut().enumerate() {
-                let j = v * 4 + jj;
-                *av = ring[((u + ROWS - tau[j]) % ROWS) * width + j];
+            let step = vdupq_n_s32(u as i32);
+            if $pro {
+                for v in 0..V {
+                    let h = vld1q_s32(pro[u * 16 + v * 4..u * 16 + v * 4 + 4].as_ptr());
+                    xin[v] = vbslq_s32(vcgtq_s32(lane_no[v], step), h, xin[v]);
+                }
             }
-            let a = vld1q_s32(a.as_ptr());
-            let sam = if has[v] {
-                let a1 = vld1q_s32(ring[prev + v * 4..prev + v * 4 + 4].as_ptr());
-                let b1 = vld1q_s32(ring[prev2 + v * 4..prev2 + v * 4 + 4].as_ptr());
-                let s17 = vsubq_s32(vaddq_s32(a1, a1), b1);
-                let s18 = vshrq_n_s32::<1>(vsubq_s32(vaddq_s32(a1, vaddq_s32(a1, a1)), b1));
-                vbslq_s32(m18[v], s18, vbslq_s32(m17[v], s17, a))
-            } else {
-                a
-            };
-            vst1q_s32(ring[row + v * 4..row + v * 4 + 4].as_mut_ptr(), xin[v]);
-            let r = vsubq_s32(xin[v], apply_weight4(wv[v], sam));
-            let mut skip = vorrq_u32(vceqq_s32(sam, z), vceqq_s32(r, z));
-            if prologue {
-                skip = vorrq_u32(skip, vcgtq_s32(lane_no[v], step));
+            let row = (u % ROWS) * width;
+            let prev = ((u + ROWS - 1) % ROWS) * width;
+            let prev2 = ((u + ROWS - 2) % ROWS) * width;
+            for v in 0..V {
+                let mut a = z;
+                for t in 0..ntaus[v] {
+                    let r = ((u + ROWS - taus[v][t].0) % ROWS) * width + v * 4;
+                    a = vbslq_s32(tmask[v][t], vld1q_s32(ring[r..r + 4].as_ptr()), a);
+                }
+                let sam = if has[v] {
+                    let a1 = vld1q_s32(ring[prev + v * 4..prev + v * 4 + 4].as_ptr());
+                    let b1 = vld1q_s32(ring[prev2 + v * 4..prev2 + v * 4 + 4].as_ptr());
+                    let s17 = vsubq_s32(vaddq_s32(a1, a1), b1);
+                    let s18 = vshrq_n_s32::<1>(vsubq_s32(vaddq_s32(a1, vaddq_s32(a1, a1)), b1));
+                    vbslq_s32(m18[v], s18, vbslq_s32(m17[v], s17, a))
+                } else {
+                    a
+                };
+                vst1q_s32(ring[row + v * 4..row + v * 4 + 4].as_mut_ptr(), xin[v]);
+                let r = vsubq_s32(xin[v], apply_weight4(wv[v], sam));
+                let mut skip = vorrq_u32(vceqq_s32(sam, z), vceqq_s32(r, z));
+                if $pro {
+                    skip = vorrq_u32(skip, vcgtq_s32(lane_no[v], step));
+                }
+                // +delta, or -delta where sam and r differ in sign (a select, which keeps the
+                // weight chain two operations shorter than C's `(delta ^ s) - s`)
+                let d = vbslq_s32(vcltzq_s32(veorq_s32(sam, r)), ndv[v], dv[v]);
+                wv[v] = vaddq_s32(wv[v], vbicq_s32(d, vreinterpretq_s32_u32(skip)));
+                res[v] = r;
             }
-            let s = vshrq_n_s32::<31>(veorq_s32(sam, r));
-            let d = vsubq_s32(veorq_s32(dv[v], s), s);
-            wv[v] = vaddq_s32(wv[v], vbicq_s32(d, vreinterpretq_s32_u32(skip)));
-            res[v] = r;
-        }
-        if u + 1 >= k {
-            vst1q_s32(outs[(last / 4) * 4..(last / 4) * 4 + 4].as_mut_ptr(), res[last / 4]);
-            buf[u + 1 - k] = outs[last];
-        }
+            if u + 1 >= k {
+                let mut o = res[0];
+                for (v, r) in res.iter().enumerate().skip(1) {
+                    if v == last_v {
+                        o = *r;
+                    }
+                }
+                buf[u + 1 - k] = vgetq_lane_s32::<0>(vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(o), sel)));
+            }
+        }};
+    }
+    let start = (k - 1).min(steps);
+    for u in 0..start {
+        step!(u, true);
+    }
+    for u in start..steps {
+        step!(u, false);
     }
 }

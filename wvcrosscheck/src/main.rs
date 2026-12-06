@@ -179,7 +179,9 @@ fn os_name() -> String {
 }
 
 fn simd() -> String {
-    let forced = std::env::var("WAVPACK_RS_NO_SIMD").map(|v| v == "1").unwrap_or(false);
+    // the kernels in use per family (level, stereo / search / mono chain choices, with the
+    // mono chain calibration timings), as wavpack-rs reports them
+    let kern = wavpack_rs::kernel_report();
     #[allow(unused_mut)]
     let mut cpu: Vec<&str> = Vec::new();
     #[cfg(target_arch = "x86_64")]
@@ -193,29 +195,16 @@ fn simd() -> String {
                 cpu.push(n);
             }
         }
-        let no_avx2 = std::env::var_os("WAVPACK_RS_NO_AVX2").is_some_and(|v| !v.is_empty() && v != "0");
-        let kern = if forced {
-            "scalar (WAVPACK_RS_NO_SIMD=1)"
-        } else if is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("avx2") && !no_avx2 {
-            "SSE4.1 stereo kernels, AVX2 filter search"
-        } else if is_x86_feature_detected!("sse4.1") {
-            "SSE4.1 stereo kernels and filter search"
-        } else {
-            "scalar (no SSE4.1)"
-        };
-        format!("wavpack-rs: {kern}; CPU has {}", cpu.join(", "))
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let kern = if forced { "scalar (WAVPACK_RS_NO_SIMD=1)" } else { "NEON stereo kernels and filter search" };
-        let sha = if std::arch::is_aarch64_feature_detected!("sha2") { "SHA2 extension" } else { "no SHA2 extension" };
-        let _ = &mut cpu;
-        format!("wavpack-rs: {kern}; CPU has NEON, {sha}")
+        cpu.push("NEON");
+        cpu.push(if std::arch::is_aarch64_feature_detected!("sha2") { "SHA2 extension" } else { "no SHA2 extension" });
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = &mut cpu;
-        format!("wavpack-rs: scalar{}", if forced { " (forced)" } else { "" })
+    if cpu.is_empty() {
+        format!("wavpack-rs: {kern}")
+    } else {
+        format!("wavpack-rs: {kern}; CPU has {}", cpu.join(", "))
     }
 }
 

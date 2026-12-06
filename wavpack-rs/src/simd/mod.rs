@@ -20,9 +20,28 @@
 //! Every kernel has a scalar twin in safe Rust and must produce bit-identical results (see
 //! the tests here and the differential suite, which can be run with the SIMD paths disabled
 //! by setting `WAVPACK_RS_NO_SIMD=1`).
+//!
+//! # Kernel selection
+//!
+//! Which kernels run is decided once per process, per *family*, from the CPU and the
+//! environment (any choice gives the same output bytes; only the speed differs):
+//!
+//! | variable | effect |
+//! |---|---|
+//! | `WAVPACK_RS_NO_SIMD=1` | every family scalar (the reference code paths) |
+//! | `WAVPACK_RS_NO_AVX2=1` | x86-64: SSE4.1 kernels only |
+//! | `WAVPACK_RS_SIMD_STEREO=0` / `1` | fused stereo decorrelation, encoder and decoder |
+//! | `WAVPACK_RS_SIMD_SEARCH=0` / `1` | filter search: batched candidates and `log2buffer()` |
+//! | `WAVPACK_RS_SIMD_MONO=0` / `1` / `fused` / `auto` | how a chain of mono passes runs in the filter search ([`MonoChain`]) |
+//!
+//! A family switched on (`1`) still needs a kernel for the CPU; without one it runs scalar.
+//! `WAVPACK_RS_SIMD_MONO` unset or `auto` measures the mono chain choices once, at first
+//! use, on a fixed synthetic block (see [`mono_chain_kernel`]): the skewed SIMD chain kernel
+//! is latency-bound, and whether it beats the scalar loops depends on the core.
 
 use crate::utils::DecorrPass;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::OnceLock;
 
 #[cfg(target_arch = "aarch64")]
 mod neon;
@@ -47,32 +66,100 @@ pub enum Level {
     Avx2 = 4,
 }
 
-static LEVEL: AtomicU8 = AtomicU8::new(0);
+/// How `extra::chain` runs a chain of mono passes over a block after the stage-by-stage
+/// start that seeds the next stage (every choice computes exactly the same samples).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonoChain {
+    /// The skewed SIMD kernel (`mono_chain`): one pass per vector lane, all passes advance
+    /// together, one sample per step.
+    Simd = 1,
+    /// The scalar fused kernels of `crate::decorr` (all passes sample by sample).
+    Fused = 2,
+    /// Every pass over the whole block, one after the other (scalar; the C order).
+    PerPass = 3,
+}
+
+impl MonoChain {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Simd),
+            2 => Some(Self::Fused),
+            3 => Some(Self::PerPass),
+            _ => None,
+        }
+    }
+    /// Short name (as `WAVPACK_RS_SIMD_MONO` spells it, `simd` = `1`, `scalar` = `0`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Simd => "simd",
+            Self::Fused => "fused",
+            Self::PerPass => "scalar",
+        }
+    }
+}
+
+/// The per-process policy, packed: bits 0..3 the level, bit 3 the stereo family, bit 4 the
+/// search family, bits 5..7 a forced `MonoChain` (0: `auto`), bit 7 "set".
+static POLICY: AtomicU8 = AtomicU8::new(0);
+const SET: u8 = 0x80;
+const STEREO_ON: u8 = 0x08;
+const SEARCH_ON: u8 = 0x10;
+
+#[inline]
+fn policy() -> u8 {
+    let p = POLICY.load(Ordering::Relaxed);
+    if p & SET != 0 {
+        p
+    } else {
+        detect()
+    }
+}
 
 /// The SIMD level in use (detected once, then cached). `WAVPACK_RS_NO_SIMD` (any value other
 /// than empty or `0`) forces the scalar code paths, for testing and comparison;
 /// `WAVPACK_RS_NO_AVX2` (likewise) limits x86-64 to the SSE4.1 kernels.
 #[inline]
 pub fn level() -> Level {
-    match LEVEL.load(Ordering::Relaxed) {
-        1 => Level::Scalar,
+    match policy() & 7 {
         2 => Level::Sse41,
         3 => Level::Neon,
         4 => Level::Avx2,
-        _ => detect(),
+        _ => Level::Scalar,
     }
 }
 
 #[cold]
-fn detect() -> Level {
-    let forced_off = env_flag("WAVPACK_RS_NO_SIMD");
-    let l = if forced_off { Level::Scalar } else { detect_cpu() };
-    LEVEL.store(l as u8, Ordering::Relaxed);
-    l
+fn detect() -> u8 {
+    let l = if env_flag("WAVPACK_RS_NO_SIMD") { Level::Scalar } else { detect_cpu() };
+    let simd = l != Level::Scalar;
+    let mut p = SET | l as u8;
+    if simd && env_switch("WAVPACK_RS_SIMD_STEREO").unwrap_or(true) {
+        p |= STEREO_ON;
+    }
+    if simd && env_switch("WAVPACK_RS_SIMD_SEARCH").unwrap_or(true) {
+        p |= SEARCH_ON;
+    }
+    let mono = match std::env::var("WAVPACK_RS_SIMD_MONO").as_deref().map(str::trim) {
+        Ok("1") | Ok("simd") => Some(MonoChain::Simd),
+        Ok("0") | Ok("scalar") => Some(MonoChain::PerPass),
+        Ok("fused") => Some(MonoChain::Fused),
+        _ => None,
+    };
+    let mono = if simd { mono } else { Some(mono.unwrap_or(MonoChain::PerPass)) };
+    if let Some(m) = mono {
+        p |= (m as u8) << 5;
+    }
+    POLICY.store(p, Ordering::Relaxed);
+    p
 }
 
 fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// `Some(false)` for `0`, `Some(true)` for any other non-empty value, `None` if unset.
+fn env_switch(name: &str) -> Option<bool> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(|v| v != "0")
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -88,11 +175,11 @@ fn detect_cpu() -> Level {
     }
 }
 
-/// SSE4.1 is available (levels `Sse41` and `Avx2`).
+/// The stereo family is on and SSE4.1 is available (levels `Sse41` and `Avx2`).
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn sse41() -> bool {
-    matches!(level(), Level::Sse41 | Level::Avx2)
+fn stereo_sse41() -> bool {
+    stereo_kernels() && matches!(level(), Level::Sse41 | Level::Avx2)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -105,16 +192,32 @@ fn detect_cpu() -> Level {
     Level::Scalar
 }
 
+/// The stereo family (`WAVPACK_RS_SIMD_STEREO`) is on and has kernels here.
+#[inline]
+pub fn stereo_kernels() -> bool {
+    policy() & STEREO_ON != 0
+}
+
+/// The level the filter-search kernels may use (`Scalar` when the search family is off).
+#[inline]
+fn search_level() -> Level {
+    if policy() & SEARCH_ON != 0 {
+        level()
+    } else {
+        Level::Scalar
+    }
+}
+
 /// Fused stereo decorrelation (see `crate::decorr::decorr_stereo_buffer`). Returns false
 /// (doing nothing) when no SIMD kernel applies; the caller then runs the scalar code.
 #[inline]
 pub fn stereo_decorr(buffer: &mut [i32], passes: &mut [DecorrPass], joint: bool) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if sse41() {
+    if stereo_sse41() {
         return x86::stereo_decorr(buffer, passes, joint);
     }
     #[cfg(target_arch = "aarch64")]
-    if level() == Level::Neon {
+    if stereo_kernels() {
         return neon::stereo_decorr(buffer, passes, joint);
     }
     let _ = (buffer, passes, joint);
@@ -126,11 +229,11 @@ pub fn stereo_decorr(buffer: &mut [i32], passes: &mut [DecorrPass], joint: bool)
 #[inline]
 pub fn unpack_stereo_decorr(buffer: &mut [i32], passes: &mut [DecorrPass]) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if sse41() {
+    if stereo_sse41() {
         return x86::unpack_stereo_decorr(buffer, passes);
     }
     #[cfg(target_arch = "aarch64")]
-    if level() == Level::Neon {
+    if stereo_kernels() {
         return neon::unpack_stereo_decorr(buffer, passes);
     }
     let _ = (buffer, passes);
@@ -138,18 +241,18 @@ pub fn unpack_stereo_decorr(buffer: &mut [i32], passes: &mut [DecorrPass]) -> bo
 }
 
 /// `utils::log2buffer()` (the sum of `wp_log2(|sample|)`, or `u32::MAX` when some value's
-/// log reaches `limit`), with the SIMD kernel of the current level. Bit-identical to the
-/// scalar function for every input and limit.
+/// log reaches `limit`), with the SIMD kernel of the current level (search family).
+/// Bit-identical to the scalar function for every input and limit.
 #[inline]
 pub fn log2buffer(samples: &[i32], limit: i32) -> u32 {
     #[cfg(target_arch = "x86_64")]
-    match level() {
+    match search_level() {
         Level::Avx2 => return search_x86::log2buffer_avx2(samples, limit),
         Level::Sse41 => return search_x86::log2buffer_sse41(samples, limit),
         _ => {}
     }
     #[cfg(target_arch = "aarch64")]
-    if level() == Level::Neon {
+    if search_level() == Level::Neon {
         return search_neon::log2buffer(samples, limit);
     }
     crate::utils::log2buffer(samples, limit)
@@ -160,30 +263,40 @@ pub fn log2buffer(samples: &[i32], limit: i32) -> u32 {
 #[inline]
 pub fn search_body(lanes: &mut crate::search::Lanes, body: &mut crate::search::Body) -> bool {
     #[cfg(target_arch = "x86_64")]
-    match level() {
+    match search_level() {
         Level::Avx2 => return search_x86::search_body_avx2(lanes, body),
         Level::Sse41 => return search_x86::search_body_sse41(lanes, body),
         _ => {}
     }
     #[cfg(target_arch = "aarch64")]
-    if level() == Level::Neon {
+    if search_level() == Level::Neon {
         return search_neon::search_body(lanes, body);
     }
     let _ = (lanes, body);
     false
 }
 
-/// Whether the batched filter search and the fused mono chains have SIMD kernels here (the
-/// scalar fallbacks are slower than running the C loops one candidate / pass at a time).
+/// Whether the batched filter search has SIMD kernels here (search family; the scalar
+/// fallback is slower than running the C loops one candidate at a time).
 #[inline]
 pub fn search_kernels() -> bool {
-    level() != Level::Scalar
+    search_level() != Level::Scalar
+}
+
+/// Whether [`mono_chain`] has a kernel for this CPU (whatever the policy).
+pub fn mono_chain_available() -> bool {
+    match level() {
+        Level::Avx2 => cfg!(target_arch = "x86_64"),
+        Level::Neon => cfg!(target_arch = "aarch64"),
+        _ => false,
+    }
 }
 
 /// The mono passes `passes` (in the C ring layout of a pass starting at `buf[0]`) over `buf`
 /// in place, one after the other, as `crate::decorr::decorr_mono_buffer` computes them (the
-/// passes' final state is not kept). Returns false (doing nothing) when no SIMD kernel
-/// applies.
+/// passes' final state is not kept), with the skewed SIMD chain kernel. Returns false (doing
+/// nothing) when no SIMD kernel applies. Runs regardless of the policy; `extra::chain`
+/// consults [`mono_chain_kernel`] first.
 #[inline]
 pub fn mono_chain(buf: &mut [i32], passes: &[DecorrPass]) -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -196,6 +309,78 @@ pub fn mono_chain(buf: &mut [i32], passes: &[DecorrPass]) -> bool {
     }
     let _ = (buf, passes);
     false
+}
+
+/// Calibrated choices by size class (`(passes + 3) / 4`, 1..=4; index 0 unused), each a
+/// `MonoChain` once measured (0: not yet).
+static MONO_AUTO: [AtomicU8; 5] = [const { AtomicU8::new(0) }; 5];
+/// The calibration timings (ns per sample x 100 for simd, fused, per-pass) by size class,
+/// for [`kernel_report`].
+static MONO_TIMES: [[AtomicU32; 3]; 5] = [const { [const { AtomicU32::new(0) }; 3] }; 5];
+static MONO_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
+/// How a chain of `passes` mono passes runs (see [`MonoChain`]): `WAVPACK_RS_SIMD_MONO` if
+/// set; without SIMD the per-pass loops; otherwise measured once per size class (passes
+/// rounded up to a multiple of 4, as the SIMD kernel's vectors) at first use, on a fixed
+/// synthetic block, the fastest choice being kept for the life of the process.
+#[inline]
+pub fn mono_chain_kernel(passes: usize) -> MonoChain {
+    let p = policy();
+    if let Some(m) = MonoChain::from_u8((p >> 5) & 3) {
+        return if m == MonoChain::Simd && !mono_chain_available() { MonoChain::Fused } else { m };
+    }
+    let class = passes.div_ceil(4).clamp(1, 4);
+    match MonoChain::from_u8(MONO_AUTO[class].load(Ordering::Relaxed)) {
+        Some(m) => m,
+        None => calibrate_mono(class),
+    }
+}
+
+#[cold]
+fn calibrate_mono(class: usize) -> MonoChain {
+    let _guard = MONO_LOCK.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = MonoChain::from_u8(MONO_AUTO[class].load(Ordering::Relaxed)) {
+        return m; // another thread measured it meanwhile
+    }
+    let t = crate::extra::time_mono_chains(class, mono_chain_available());
+    for (slot, v) in MONO_TIMES[class].iter().zip(t) {
+        slot.store(v.map_or(0, |ns| (ns * 100.0).round().clamp(1.0, u32::MAX as f64) as u32), Ordering::Relaxed);
+    }
+    let choices = [MonoChain::Simd, MonoChain::Fused, MonoChain::PerPass];
+    let best = choices
+        .iter()
+        .zip(t)
+        .filter_map(|(&c, v)| v.map(|ns| (c, ns)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(MonoChain::PerPass, |b| b.0);
+    MONO_AUTO[class].store(best as u8, Ordering::Relaxed);
+    best
+}
+
+/// One line per kernel family: what runs in this process (calibrating the mono chain
+/// choices if that has not happened yet), with the calibration timings.
+pub fn kernel_report() -> String {
+    let p = policy();
+    let on = |b: bool| if b { "simd" } else { "scalar" };
+    let mut s = format!(
+        "level {:?}; stereo {}; search {}; mono chain",
+        level(),
+        on(p & STEREO_ON != 0),
+        on(search_kernels())
+    );
+    for class in 1..=4 {
+        let m = mono_chain_kernel(class * 4);
+        s += &format!(" [{}..={} passes: {}", class * 4 - 3, class * 4, m.name());
+        let t: Vec<u32> = MONO_TIMES[class].iter().map(|v| v.load(Ordering::Relaxed)).collect();
+        if t.iter().any(|&v| v != 0) {
+            let f = |v: u32| if v == 0 { "-".to_string() } else { format!("{:.2}", v as f64 / 100.0) };
+            s += &format!(" (ns/sample simd {} fused {} scalar {})", f(t[0]), f(t[1]), f(t[2]));
+        } else if MonoChain::from_u8((p >> 5) & 3).is_some() {
+            s += " (forced)";
+        }
+        s += "]";
+    }
+    s
 }
 
 #[cfg(test)]
@@ -307,8 +492,8 @@ mod tests {
 
     #[test]
     fn stereo_simd_matches_scalar() {
-        if level() == Level::Scalar {
-            eprintln!("SIMD not available or disabled; nothing to compare");
+        if !stereo_kernels() {
+            eprintln!("stereo SIMD kernels not available or disabled; nothing to compare");
             return;
         }
         let mut rng = Rng(7);
@@ -379,7 +564,7 @@ mod tests {
                 assert_eq!(b0, b2, "round {round}: SIMD samples differ");
                 assert!(same(&p0, &p2), "round {round}: SIMD state differs");
             } else {
-                assert_eq!(level(), Level::Scalar, "a SIMD kernel must apply to every valid list");
+                assert!(!stereo_kernels(), "a SIMD kernel must apply to every valid list");
             }
 
             // mono (fixed lists only have positive terms)

@@ -57,7 +57,7 @@
 use crate::decorr::{mono_step, stereo_step, store, Regs, Ring};
 use crate::pack::{PackCtx, PackStream};
 use crate::search::{Batch, Cand, CandResult, MIN_BATCH};
-use crate::simd::log2buffer;
+use crate::simd::{log2buffer, MonoChain};
 use crate::utils::*;
 use crate::words::{nosend_word, scan_word};
 
@@ -319,11 +319,19 @@ enum Seed {
 /// sample (`crate::decorr`, SIMD for stereo), which keeps every stage's weight chain in
 /// flight at once. (A forward pass is the same computation whether it runs to the end in one
 /// call or stops after `SEED_LEN` frames with its state rotated to the C ring layout and
-/// continues there.) `tmp` is scratch of the same size.
+/// continues there.) `tmp` is scratch of the same size. Mono chains run the rest as
+/// `crate::simd::mono_chain_kernel` says (all choices compute the same samples).
 fn chain(buf: &mut [i32], tmp: &mut [i32], n: usize, stereo: bool, stages: &mut [DecorrPass], seed: Seed) {
+    // (stereo chains always run fused: the choice is for mono chains only)
+    let mono = if stereo { MonoChain::Fused } else { crate::simd::mono_chain_kernel(stages.len()) };
+    chain_with(buf, tmp, n, stereo, stages, seed, mono);
+}
+
+/// [`chain`] with the mono chain choice given.
+fn chain_with(buf: &mut [i32], tmp: &mut [i32], n: usize, stereo: bool, stages: &mut [DecorrPass], seed: Seed, mono: MonoChain) {
     let s = if stereo { 2 } else { 1 };
-    // (mono without SIMD: every stage over the whole block, one at a time, is faster)
-    let len = if stereo || crate::simd::search_kernels() { n.min(SEED_LEN) } else { n };
+    // (MonoChain::PerPass: every stage over the whole block, one at a time)
+    let len = if stereo || mono != MonoChain::PerPass { n.min(SEED_LEN) } else { n };
     let mut run = [DecorrPass::default(); MAX_NTERMS];
     for (j, st) in stages.iter_mut().enumerate() {
         let mut dp;
@@ -393,11 +401,74 @@ fn chain(buf: &mut [i32], tmp: &mut [i32], n: usize, stereo: bool, stages: &mut 
         if stereo {
             crate::decorr::decorr_stereo_buffer(&mut buf[len * 2..n * 2], &mut run[..k], false);
         } else {
-            if !crate::simd::mono_chain(&mut buf[len..n], &run[..k]) {
+            if mono != MonoChain::Simd || !crate::simd::mono_chain(&mut buf[len..n], &run[..k]) {
                 crate::decorr::decorr_mono_buffer(&mut buf[len..n], &mut run[..k], n - len);
             }
         }
     }
+}
+
+/// Calibration for `crate::simd::mono_chain_kernel`: ns per sample of the forward part of
+/// a mono [`chain`] (past the stage-by-stage start) for size class `class` (1..=4: a
+/// default term list of 4, 5, 10 or 16 passes), with the SIMD kernel (`None` if
+/// `simd` is false), the scalar fused kernels and the per-pass loops, in that order. Fixed,
+/// deterministic input (programme-like 24-bit material); best of a few interleaved runs.
+pub(crate) fn time_mono_chains(class: usize, simd: bool) -> [Option<f64>; 3] {
+    use std::time::Instant;
+    const N: usize = 3072;
+    const REPS: usize = 4;
+    let terms: &[i32] = match class {
+        1 => &[18, 18, 2, 17],
+        2 => &[18, 18, 2, 17, 3],
+        3 => &[18, 18, 18, 1, 2, 3, 5, 1, 17, 4],
+        _ => &[18, 18, 2, 3, 1, 18, 2, 4, 7, 5, 3, 6, 8, 1, 18, 2],
+    };
+    // a low-passed pseudo-random walk plus a tone, 24-bit
+    let mut x: u32 = 0x1234_5678;
+    let mut lp = 0i64;
+    let input: Vec<i32> = (0..N)
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            lp = (lp * 15 + ((x as i32 >> 10) as i64)) / 16;
+            let tone = ((i as i64 * 37) % 400 - 200) * 9000;
+            (lp + tone).clamp(-(1 << 23), (1 << 23) - 1) as i32
+        })
+        .collect();
+    let passes: Vec<DecorrPass> = terms.iter().map(|&t| DecorrPass { term: t, delta: 2, ..Default::default() }).collect();
+    let mut buf = vec![0i32; N];
+    let mut tmp = vec![0i32; N];
+    let mut best = [f64::MAX; 3];
+    for _ in 0..REPS {
+        for (c, b) in best.iter_mut().enumerate() {
+            if c == 0 && !simd {
+                continue;
+            }
+            buf.copy_from_slice(&input);
+            let mut run = passes.clone();
+            let t = Instant::now();
+            match c {
+                0 => {
+                    crate::simd::mono_chain(&mut buf, &run);
+                }
+                1 => {
+                    crate::decorr::decorr_mono_buffer(&mut buf, &mut run, N);
+                }
+                _ => {
+                    for dp in run.iter_mut() {
+                        decorr_mono_pass(&buf, &mut tmp, N, dp, 1);
+                        buf.copy_from_slice(&tmp);
+                    }
+                }
+            }
+            let e = t.elapsed().as_secs_f64();
+            std::hint::black_box(&buf);
+            *b = b.min(e);
+        }
+    }
+    let ns = |t: f64| if t == f64::MAX { None } else { Some(t * 1e9 / N as f64) };
+    [ns(best[0]), ns(best[1]), ns(best[2])]
 }
 
 // =========================================================================================
@@ -1915,6 +1986,7 @@ fn execute_stereo_in(ps: &mut PackStream, ctx: &PackCtx, sc: &mut Scratch, sampl
 mod tests {
     use super::PORTABLE_MIN_LOG_LIMIT;
     use crate::search::{Batch, Cand, CandResult};
+    use crate::simd::MonoChain;
     use crate::utils::{log2buffer, wp_log2, DecorrPass, MAX_NTERMS};
 
     struct Rng(u64);
@@ -2117,20 +2189,27 @@ mod tests {
                 .collect();
             let tbase = if execute { 0 } else { (rng.next() % 3) as usize };
             let (want, seeded) = chain_reference(&samples, n, stereo, &stages, execute, tbase);
-            let mut buf = samples.clone();
-            let mut tmp = vec![0i32; n * s];
-            let mut st = stages.clone();
             let seed = if execute { super::Seed::Execute } else { super::Seed::Buffer(tbase) };
-            super::chain(&mut buf, &mut tmp, n, stereo, &mut st, seed);
             let ctx = format!("round {round} stereo={stereo} n={n} bits={bits} execute={execute} terms={:?}", stages.iter().map(|d| d.term).collect::<Vec<_>>());
-            assert_eq!(buf, want, "{ctx}: output");
-            for (a, b) in st.iter().zip(&seeded) {
-                assert_eq!((a.weight_a, a.samples_a), (b.weight_a, b.samples_a), "{ctx}: seeded A");
-                if stereo {
-                    assert_eq!((a.weight_b, a.samples_b), (b.weight_b, b.samples_b), "{ctx}: seeded B");
+            // the policy's choice, then every mono chain choice
+            let choices = [None, Some(MonoChain::Simd), Some(MonoChain::Fused), Some(MonoChain::PerPass)];
+            for mono in choices.into_iter().take(if stereo { 1 } else { 4 }) {
+                let mut buf = samples.clone();
+                let mut tmp = vec![0i32; n * s];
+                let mut st = stages.clone();
+                match mono {
+                    None => super::chain(&mut buf, &mut tmp, n, stereo, &mut st, seed),
+                    Some(m) => super::chain_with(&mut buf, &mut tmp, n, stereo, &mut st, seed, m),
                 }
+                assert_eq!(buf, want, "{ctx} {mono:?}: output");
+                for (a, b) in st.iter().zip(&seeded) {
+                    assert_eq!((a.weight_a, a.samples_a), (b.weight_a, b.samples_a), "{ctx} {mono:?}: seeded A");
+                    if stereo {
+                        assert_eq!((a.weight_b, a.samples_b), (b.weight_b, b.samples_b), "{ctx} {mono:?}: seeded B");
+                    }
+                }
+                cases += 1;
             }
-            cases += 1;
 
             // the mono chain kernel on its own, from random (extreme) states
             if !stereo && k <= 16 {
@@ -2150,6 +2229,20 @@ mod tests {
             }
         }
         eprintln!("chained_passes_match_one_at_a_time: {cases} chains identical (SIMD level {:?})", crate::simd::level());
+    }
+
+    /// The calibration of the mono chain choices runs and yields a timing for every
+    /// available choice, and the policy's choice is one of them.
+    #[test]
+    fn mono_chain_calibration() {
+        for class in 1..=4 {
+            let t = super::time_mono_chains(class, crate::simd::mono_chain_available());
+            assert_eq!(t[0].is_some(), crate::simd::mono_chain_available());
+            assert!(t[1].is_some_and(|v| v > 0.0) && t[2].is_some_and(|v| v > 0.0), "{t:?}");
+            let m = crate::simd::mono_chain_kernel(class * 4);
+            assert!(m != MonoChain::Simd || crate::simd::mono_chain_available());
+        }
+        eprintln!("mono_chain_calibration: {}", crate::simd::kernel_report());
     }
 
     /// libwavpack's portable C `log2buffer()` (entropy_utils.c): the per-value log is

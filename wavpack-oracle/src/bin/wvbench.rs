@@ -14,8 +14,18 @@
 //! `fast`, `default`, `high` or `vhigh`, optionally with an extra level: `default-x4`,
 //! `high-x6`, or just `x4` (= `default-x4`).
 //!
+//! `WVBENCH_WARMUP_MS=<ms>`: busy work before the first timed case (default 500), so the
+//! first row is not measured during a clock ramp or on a little core.
+//!
 //! `WVBENCH_CASES=<list>`: comma-separated substrings; only material whose name contains
 //! one of them is run (e.g. `mono,5.1`).
+//!
+//! `wvbench --kernels [secs]` (default 2): wavpack-rs only, once per kernel choice, so that
+//! the owner of a CPU can see in one run which SIMD kernel family pays off there. Each
+//! choice runs in a child process with the environment variables that select it (see the
+//! wavpack-rs README, *Kernel selection*); modes default to `default,high,x4`. On CPUs with
+//! big and little cores, pin the run to one core type (`taskset -c N` on Linux), since the
+//! children are separate processes.
 
 use std::time::Instant;
 use wavpack_oracle::{oracle_decode, oracle_encode};
@@ -89,24 +99,155 @@ fn parse_mode(m: &str) -> (String, Mode, u32) {
     (label, mode, extra)
 }
 
-fn main() {
+/// The bench material: (name, channels, bits, bytes per sample, float, rate).
+const CASES: [(&str, usize, u32, u32, bool, u32); 7] = [
+    ("mono 24-bit 48k", 1, 24, 3, false, 48000),
+    ("stereo 16-bit 44.1k", 2, 16, 2, false, 44100),
+    ("stereo 24-bit 48k", 2, 24, 3, false, 48000),
+    ("5.1 24-bit 48k", 6, 24, 3, false, 48000),
+    ("stereo float32 48k", 2, 32, 4, true, 48000),
+    ("stereo 24-bit 192k", 2, 24, 3, false, 192000),
+    ("128ch 24-bit 48k (ADM)", 128, 24, 3, false, 48000),
+];
+
+/// The kernel choices of `--kernels`: (column label, environment).
+const CHOICES: [(&str, &[(&str, &str)]); 7] = [
+    ("auto", &[]),
+    ("scalar", &[("WAVPACK_RS_NO_SIMD", "1")]),
+    ("stereo=0", &[("WAVPACK_RS_SIMD_STEREO", "0")]),
+    ("search=0", &[("WAVPACK_RS_SIMD_SEARCH", "0")]),
+    ("mono=1", &[("WAVPACK_RS_SIMD_MONO", "1")]),
+    ("mono=fused", &[("WAVPACK_RS_SIMD_MONO", "fused")]),
+    ("mono=0", &[("WAVPACK_RS_SIMD_MONO", "0")]),
+];
+/// Columns of the decode table (only the stereo family is used by the decoder).
+const DECODE_CHOICES: [&str; 3] = ["auto", "scalar", "stereo=0"];
+
+/// About half a second of busy work before the first timed case, so that the first row is
+/// not measured while the clock ramps up, or on a little core before the scheduler moves
+/// the process to a big one (`WVBENCH_WARMUP_MS`, default 500; 0 = none).
+fn warm_up() {
+    let ms: u64 = std::env::var("WVBENCH_WARMUP_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(500);
+    let t = Instant::now();
+    let s = material(1, 4800, 48000.0, 24, false);
+    let cfg = EncodeConfig::new(1, 24, 3, false, 48000, Mode::Default);
+    while t.elapsed().as_millis() < ms as u128 {
+        std::hint::black_box(wavpack_rs::encode_with(&s, &cfg).unwrap());
+    }
+}
+
+fn selected(name: &str, only: &[String]) -> bool {
+    only.is_empty() || only.iter().any(|o| name.contains(o.as_str()))
+}
+
+/// `--kernels`: one child process per kernel choice, then the tables.
+fn kernels(secs: usize) {
+    let exe = std::env::current_exe().expect("own path");
+    let modes = std::env::var("WVBENCH_MODES").unwrap_or_else(|_| "default,high,x4".into());
+    // rows: (material, mode) -> per choice (enc, dec)
+    let mut rows: Vec<(String, String, Vec<(f64, f64)>)> = Vec::new();
+    let mut reports = Vec::new();
+    for (k, (label, env)) in CHOICES.iter().enumerate() {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--kernel-child").arg(secs.to_string()).env("WVBENCH_MODES", &modes);
+        for (name, _) in std::env::vars() {
+            if name.starts_with("WAVPACK_RS_") {
+                cmd.env_remove(name);
+            }
+        }
+        for (name, value) in env.iter() {
+            cmd.env(name, value);
+        }
+        eprintln!("running {label} ...");
+        let out = cmd.output().expect("run the child");
+        assert!(out.status.success(), "{label}: {}", String::from_utf8_lossy(&out.stderr));
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.as_slice() {
+                ["kernels", r] => reports.push(format!("{label:<11} {r}")),
+                [name, mode, enc, dec] => {
+                    let v = (enc.parse().unwrap_or(f64::NAN), dec.parse().unwrap_or(f64::NAN));
+                    if k == 0 {
+                        rows.push((name.to_string(), mode.to_string(), vec![v]));
+                    } else if let Some(r) = rows.iter_mut().find(|r| r.0 == *name && r.1 == *mode) {
+                        r.2.push(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    println!("kernel choices (wavpack-rs {}, {} s of material per case; MB/s of PCM, single thread, best of 3)", env!("CARGO_PKG_VERSION"), secs);
+    for r in &reports {
+        println!("  {r}");
+    }
+    let table = |title: &str, cols: &[&str], dec: bool| {
+        println!("\n{title}");
+        print!("{:<26} {:<10}", "material", "mode");
+        for c in cols {
+            print!(" {c:>10}");
+        }
+        println!();
+        for (name, mode, v) in &rows {
+            print!("{name:<26} {mode:<10}");
+            for c in cols {
+                let i = CHOICES.iter().position(|x| x.0 == *c).expect("known choice");
+                let x = v.get(i).map_or(f64::NAN, |p| if dec { p.1 } else { p.0 });
+                print!(" {x:>10.1}");
+            }
+            println!();
+        }
+    };
+    let all: Vec<&str> = CHOICES.iter().map(|c| c.0).collect();
+    table("encode", &all, false);
+    table("decode", &DECODE_CHOICES, true);
+}
+
+/// The child of `--kernels`: wavpack-rs only, tab-separated rows.
+fn kernel_child(secs: usize) {
     let modes: Vec<(String, Mode, u32)> =
         std::env::var("WVBENCH_MODES").unwrap_or_else(|_| "default,high".into()).split(',').map(parse_mode).collect();
     let only: Vec<String> = std::env::var("WVBENCH_CASES").map(|s| s.split(',').map(String::from).collect()).unwrap_or_default();
-    let secs: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(20);
+    println!("kernels\t{}", wavpack_rs::kernel_report());
+    warm_up();
+    for (name, ch, bits, bytes, float, rate) in CASES {
+        if !selected(name, &only) {
+            continue;
+        }
+        let frames = if ch > 8 { rate as usize * 2 } else { rate as usize * secs };
+        let s = material(ch, frames, rate as f64, bits, float);
+        let pcm_mb = (frames * ch * bytes as usize) as f64 / 1e6;
+        for (label, mode, extra) in &modes {
+            let mut cfg = EncodeConfig::new(ch as u32, bits, bytes, float, rate, *mode);
+            cfg.extra = *extra;
+            let cfg = wavpack_oracle::for_oracle(&cfg);
+            let mut out = Vec::new();
+            let (t_enc, _) = best_of(3, || {
+                out = wavpack_rs::encode_with(&s, &cfg).unwrap();
+                out.len()
+            });
+            let (t_dec, _) = best_of(3, || wavpack_rs::decode(&out).unwrap().0.len());
+            println!("{name}\t{label}\t{:.1}\t{:.1}", pcm_mb / t_enc, pcm_mb / t_dec);
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("--kernels") => return kernels(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2)),
+        Some("--kernel-child") => return kernel_child(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2)),
+        _ => {}
+    }
+    let modes: Vec<(String, Mode, u32)> =
+        std::env::var("WVBENCH_MODES").unwrap_or_else(|_| "default,high".into()).split(',').map(parse_mode).collect();
+    let only: Vec<String> = std::env::var("WVBENCH_CASES").map(|s| s.split(',').map(String::from).collect()).unwrap_or_default();
+    let secs: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(20);
     let chunk: usize = std::env::var("WVBENCH_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let cases: [(&str, usize, u32, u32, bool, u32); 7] = [
-        ("mono 24-bit 48k", 1, 24, 3, false, 48000),
-        ("stereo 16-bit 44.1k", 2, 16, 2, false, 44100),
-        ("stereo 24-bit 48k", 2, 24, 3, false, 48000),
-        ("5.1 24-bit 48k", 6, 24, 3, false, 48000),
-        ("stereo float32 48k", 2, 32, 4, true, 48000),
-        ("stereo 24-bit 192k", 2, 24, 3, false, 192000),
-        ("128ch 24-bit 48k (ADM)", 128, 24, 3, false, 48000),
-    ];
+    warm_up();
     println!("{:<26} {:<10} {:>10} {:>10} {:>10} {:>10} {:>8} {:>9}", "material", "mode", "enc rs", "enc C", "dec rs", "dec C", "ratio", "identical");
-    for (name, ch, bits, bytes, float, rate) in cases {
-        if !only.is_empty() && !only.iter().any(|o| name.contains(o.as_str())) {
+    for (name, ch, bits, bytes, float, rate) in CASES {
+        if !selected(name, &only) {
             continue;
         }
         let frames = if ch > 8 { rate as usize * 2 } else { rate as usize * secs };

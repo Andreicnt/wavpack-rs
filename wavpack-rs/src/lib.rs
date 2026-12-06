@@ -187,6 +187,16 @@
 //! `WAVPACK_RS_NO_SIMD=1` forces the scalar code. Independent chunks can be coded on several
 //! threads with [`encode_blocks_par`] / [`decode_blocks_par`].
 //!
+//! The kernels form three families, each of which can be switched with an environment
+//! variable (read once per process; every choice gives the same bytes):
+//! `WAVPACK_RS_SIMD_STEREO=0|1` (fused stereo decorrelation), `WAVPACK_RS_SIMD_SEARCH=0|1`
+//! (filter search: batched candidates, `log2buffer()`) and
+//! `WAVPACK_RS_SIMD_MONO=1|fused|0|auto` (chains of mono passes in the filter search: the
+//! skewed SIMD kernel, the scalar fused kernels, or pass by pass). `auto`, the default,
+//! measures the mono chain choices once at first use on a fixed synthetic block and keeps
+//! the fastest, since which one wins depends on the core. `WAVPACK_RS_NO_AVX2=1` limits
+//! x86-64 to the SSE4.1 kernels. [`kernel_report`] describes the choices in effect.
+//!
 //! # Correspondence with libwavpack
 //!
 //! Each module names the libwavpack 5.8.1 source files it ports, and the functions say which
@@ -243,6 +253,15 @@ mod words;
 pub use decoder::StreamDecoder;
 pub use encoder::{EncodeConfig, Encoded, HybridConfig, Mode, StreamEncoder};
 pub use par::{decode_blocks_par, encode_blocks_par};
+
+/// A one-line description of the kernels this process runs: the instruction-set level and,
+/// per kernel family (stereo decorrelation, filter search, mono chains), whether the SIMD or
+/// the scalar code runs, with the timings of the mono chain calibration (see the crate
+/// documentation, *Performance*). Calling it runs that calibration if it has not run yet.
+/// For diagnostics and benchmarks; the format may change between versions.
+pub fn kernel_report() -> String {
+    simd::kernel_report()
+}
 
 // The README's examples are compiled and run as doctests (`cargo test --doc`).
 #[cfg(doctest)]
