@@ -1,89 +1,146 @@
 // Copyright (c) 2026 Andrei Constantinescu and Claude (Anthropic)
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Container parsing: RIFF/WAVE (incl. BWF), RF64, BW64 (ds64), Sony Wave64, DSF, DSDIFF.
+//! Container parsing: RIFF/WAVE (incl. BWF), RF64, BW64 (ds64), Sony Wave64, AIFF, AIFF-C,
+//! DSF, DSDIFF.
 //!
 //! A file is split the way the wavpack command-line program splits it: the *header* is
 //! every byte before the audio samples, the *audio* is a whole number of sample frames, the
 //! *trailer* is every byte after them (chunk pad byte, chunks after the data, garbage). The
 //! header and trailer are stored verbatim as WavPack wrapper metadata, so header + audio +
 //! trailer is exactly the original file. The format checks follow the CLI's parsers
-//! (`cli/riff.c`, `wave64.c`, `dsf.c`, `dsdiff.c` of WavPack 5.8.1); unlike the CLI there is
-//! no size limit on header chunks (ADM `axml` can be tens of MB).
+//! (`cli/riff.c`, `wave64.c`, `aiff.c`, `dsf.c`, `dsdiff.c` of WavPack 5.8.1); unlike the CLI
+//! there is no size limit on header chunks (ADM `axml` can be tens of MB).
 
 use std::fs::File;
 
 use crate::io::{read_at_full, read_vec};
 
 /// Container kinds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
+    /// Microsoft RIFF/WAVE, including BWF.
     Riff,
+    /// EBU RF64 (`ds64` sizes, > 4 GB).
     Rf64,
+    /// ITU BW64 (RF64 with ADM metadata).
     Bw64,
+    /// Sony Wave64.
     W64,
+    /// Apple AIFF (big-endian PCM).
+    Aiff,
+    /// Apple AIFF-C (uncompressed: `NONE`, `sowt`, `fl32`).
+    Aifc,
+    /// Sony DSD Stream File.
     Dsf,
+    /// Philips DSDIFF (uncompressed DSD).
     Dff,
 }
 
 impl Kind {
+    /// Human-readable name ("RIFF/WAVE", "RF64", ...).
     pub fn name(self) -> &'static str {
         match self {
             Kind::Riff => "RIFF/WAVE",
             Kind::Rf64 => "RF64",
             Kind::Bw64 => "BW64",
             Kind::W64 => "Wave64",
+            Kind::Aiff => "AIFF",
+            Kind::Aifc => "AIFF-C",
             Kind::Dsf => "DSF",
             Kind::Dff => "DSDIFF",
         }
     }
-    /// libwavpack `WP_FORMAT_*`.
+    /// libwavpack `WP_FORMAT_*` (stored in the stream; non-zero values make the wrapper go
+    /// into `ID_ALT_HEADER` / `ID_ALT_TRAILER`).
     pub fn file_format(self) -> u8 {
         match self {
             Kind::Riff | Kind::Rf64 | Kind::Bw64 => 0,
             Kind::W64 => 1,
             Kind::Dff => 3,
             Kind::Dsf => 4,
+            Kind::Aiff | Kind::Aifc => 5,
         }
     }
+    /// The usual file extension, without the dot.
     pub fn default_ext(self) -> &'static str {
         match self {
             Kind::Riff | Kind::Rf64 | Kind::Bw64 => "wav",
             Kind::W64 => "w64",
+            Kind::Aiff | Kind::Aifc => "aif",
             Kind::Dff => "dff",
             Kind::Dsf => "dsf",
         }
     }
 }
 
+/// Chunk alignment of a format as `wvunpack` 5.8.1 applies it after the audio
+/// (`file_formats[].chunk_alignment` in wvunpack.c): when the audio is not a multiple of
+/// it, `wvunpack` writes zero bytes to pad it and then skips up to as many leading zero
+/// bytes of the stored trailer. Indexed by libwavpack `WP_FORMAT_*`.
+pub fn wvunpack_chunk_alignment(file_format: u8) -> u64 {
+    match file_format {
+        0 => 2, // wav
+        1 => 8, // w64
+        3 => 2, // dff
+        5 => 2, // aif
+        _ => 1, // caf, dsf
+    }
+}
+
 /// How the audio bytes map to WavPack samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleFmt {
-    /// Little-endian integer PCM in `bytes` bytes (8-bit is unsigned).
-    Pcm { bytes: u32 },
-    /// IEEE-754 single precision, little endian.
-    Float32,
+    /// Integer PCM in `bytes` bytes per sample. 8-bit samples are unsigned (WAV) unless
+    /// `signed_bytes` (AIFF); wider ones are always signed.
+    Pcm {
+        /// bytes per sample (1..=4)
+        bytes: u32,
+        /// big-endian byte order (AIFF, AIFF-C `NONE`)
+        big_endian: bool,
+        /// 8-bit samples are signed (AIFF)
+        signed_bytes: bool,
+    },
+    /// IEEE-754 single precision.
+    Float32 {
+        /// big-endian byte order (AIFF-C `fl32`)
+        big_endian: bool,
+    },
     /// DSD bytes. `lsb_first`: bit order of the file (the bytes are bit-reversed to MSB
     /// first for WavPack, as the CLI does); `dsf_blocks`: 4096-byte per-channel blocks.
-    Dsd { lsb_first: bool, dsf_blocks: bool },
+    Dsd {
+        /// the file stores the 1-bit samples LSB first (DSF with 1 bit per sample)
+        lsb_first: bool,
+        /// the audio is in 4096-byte blocks per channel (DSF)
+        dsf_blocks: bool,
+    },
 }
 
-#[derive(Clone, Debug)]
+/// A chunk found in the file (for reports: the parser does not need all of them).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
+    /// The chunk id (`?` for non-printable bytes; Wave64 GUIDs as their FourCC or in hex).
     pub id: String,
+    /// Offset of the chunk header in the file.
     pub offset: u64,
+    /// Size of the chunk payload.
     pub size: u64,
 }
 
-/// A file WavPack can code.
+/// A file WavPack can code: where its audio is and how to code it.
 #[derive(Clone, Debug)]
 pub struct Layout {
+    /// The container.
     pub kind: Kind,
     /// e.g. "PCM (0x0001)", "EXTENSIBLE/IEEE float", "DSD (1-bit LSB first)"
     pub codec: String,
+    /// WAVE format tag (0 for the other containers).
     pub format_tag: u32,
+    /// Sample format of the audio bytes.
     pub fmt: SampleFmt,
+    /// Number of channels.
     pub channels: u32,
+    /// Channel mask, exactly as the wavpack CLI derives it.
     pub channel_mask: u32,
     /// valid bits per sample (32 for float, 8 for DSD)
     pub bits: u32,
@@ -91,44 +148,57 @@ pub struct Layout {
     pub rate: u32,
     /// the rate given to WavPack (DSD: bytes per second per channel)
     pub wv_rate: u32,
+    /// qmode bits for the encoder ([`wavpack_rs::qmode`]: byte order, signed bytes, DSD
+    /// bit order and blocking), as the CLI sets them
     pub qmode: u32,
     /// header length = offset of the first audio byte
     pub audio_off: u64,
+    /// length of the audio (a whole number of frames)
     pub audio_len: u64,
     /// sample frames given to WavPack (DSD: bytes per channel)
     pub frames: u64,
+    /// Length of the whole file.
     pub file_len: u64,
+    /// The chunks found (including those after the audio, as far as they parse).
     pub chunks: Vec<Chunk>,
+    /// Remarks about irregularities (truncated data, partial frames, ...).
     pub notes: Vec<String>,
 }
 
 impl Layout {
+    /// Bytes per sample frame (DSD: one byte per channel).
     pub fn frame_bytes(&self) -> u64 {
-        match self.fmt {
-            SampleFmt::Pcm { bytes } => bytes as u64 * self.channels as u64,
-            SampleFmt::Float32 => 4 * self.channels as u64,
-            SampleFmt::Dsd { .. } => self.channels as u64,
-        }
+        self.bytes_per_sample() as u64 * self.channels as u64
     }
+    /// Container bytes per sample.
     pub fn bytes_per_sample(&self) -> u32 {
         match self.fmt {
-            SampleFmt::Pcm { bytes } => bytes,
-            SampleFmt::Float32 => 4,
+            SampleFmt::Pcm { bytes, .. } => bytes,
+            SampleFmt::Float32 { .. } => 4,
             SampleFmt::Dsd { .. } => 1,
         }
     }
+    /// The audio is 32-bit float.
+    pub fn is_float(&self) -> bool {
+        matches!(self.fmt, SampleFmt::Float32 { .. })
+    }
+    /// Offset of the trailer (the first byte after the audio).
     pub fn trailer_off(&self) -> u64 {
         self.audio_off + self.audio_len
     }
+    /// Length of the trailer.
     pub fn trailer_len(&self) -> u64 {
         self.file_len - self.trailer_off()
     }
+    /// The audio is DSD.
     pub fn is_dsd(&self) -> bool {
         matches!(self.fmt, SampleFmt::Dsd { .. })
     }
+    /// The file has ADM metadata (an `axml` or `chna` chunk).
     pub fn adm(&self) -> bool {
         self.chunks.iter().any(|c| c.id == "axml" || c.id == "chna")
     }
+    /// Duration in seconds.
     pub fn duration(&self) -> f64 {
         if self.is_dsd() {
             self.frames as f64 * 8.0 / self.rate.max(1) as f64
@@ -140,9 +210,17 @@ impl Layout {
 
 /// Parse result.
 pub enum Parsed {
+    /// A file WavPack can code.
     Audio(Layout),
     /// Recognised container that WavPack cannot code (or a broken one).
-    Unsupported { kind: Option<Kind>, reason: String, chunks: Vec<Chunk> },
+    Unsupported {
+        /// the container, if recognised
+        kind: Option<Kind>,
+        /// why it cannot be coded
+        reason: String,
+        /// the chunks found before the problem
+        chunks: Vec<Chunk>,
+    },
     /// Not an audio container at all.
     NotAudio,
 }
@@ -175,6 +253,13 @@ pub fn sniff(head: &[u8]) -> Option<Kind> {
     }
     if head.len() >= 4 && &head[0..4] == b"DSD " {
         return Some(Kind::Dsf);
+    }
+    if head.len() >= 12 && &head[0..4] == b"FORM" {
+        match &head[8..12] {
+            b"AIFF" => return Some(Kind::Aiff),
+            b"AIFC" => return Some(Kind::Aifc),
+            _ => {}
+        }
     }
     None
 }
@@ -278,22 +363,38 @@ fn parse_fmt(b: &[u8]) -> Result<WaveFmt, String> {
     } else {
         le32(b, 20)
     };
-    let fmt = if format == 3 { SampleFmt::Float32 } else { SampleFmt::Pcm { bytes } };
+    let fmt = if format == 3 { SampleFmt::Float32 { big_endian: false } } else { SampleFmt::Pcm { bytes, big_endian: false, signed_bytes: false } };
     Ok(WaveFmt { tag, codec, channels, rate, block_align, bits: if format == 3 { 32 } else { valid }, fmt, mask })
 }
 
+/// Chunk header styles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    /// RIFF: FourCC + LE32 size, even padding
+    Riff,
+    /// Wave64: GUID + LE64 size (including the header), 8-byte alignment
+    W64,
+    /// DSDIFF: FourCC + BE64 size, even padding
+    Dff,
+    /// AIFF: FourCC + BE32 size, even padding
+    Aiff,
+}
+
 /// Chunks after the audio (best effort, for the report): stops at anything implausible.
-fn trailing_chunks(f: &File, mut pos: u64, end: u64, w64: bool, be: bool, chunks: &mut Vec<Chunk>, notes: &mut Vec<String>) {
-    let hlen = if w64 { 24 } else if be { 12 } else { 8 };
+fn trailing_chunks(f: &File, mut pos: u64, end: u64, style: Style, chunks: &mut Vec<Chunk>, notes: &mut Vec<String>) {
+    let hlen = match style {
+        Style::W64 => 24,
+        Style::Dff => 12,
+        Style::Riff | Style::Aiff => 8,
+    };
     let mut n = 0;
     while pos + hlen <= end && n < 10_000 {
         let Ok(h) = read_vec(f, pos, hlen as usize) else { break };
-        let (id, total) = if w64 {
-            (guid_name(&h[..16]), le64(&h, 16).div_ceil(8) * 8)
-        } else if be {
-            (fourcc(&h[..4]), 12 + be64(&h, 4).div_ceil(2) * 2)
-        } else {
-            (fourcc(&h[..4]), 8 + (le32(&h, 4) as u64).div_ceil(2) * 2)
+        let (id, total) = match style {
+            Style::W64 => (guid_name(&h[..16]), le64(&h, 16).div_ceil(8) * 8),
+            Style::Dff => (fourcc(&h[..4]), 12 + be64(&h, 4).div_ceil(2) * 2),
+            Style::Riff => (fourcc(&h[..4]), 8 + (le32(&h, 4) as u64).div_ceil(2) * 2),
+            Style::Aiff => (fourcc(&h[..4]), 8 + (be32(&h, 4) as u64).div_ceil(2) * 2),
         };
         let plausible = id.chars().all(|c| c != '?') && total >= hlen && pos + total <= end + 1;
         if !plausible {
@@ -308,7 +409,9 @@ fn trailing_chunks(f: &File, mut pos: u64, end: u64, w64: bool, be: bool, chunks
     }
 }
 
-/// Parse the container of `f` (`len` bytes) whose first bytes are `head`.
+/// Parse the container of `f` (`len` bytes) whose first bytes are `head` (see [`head`]).
+///
+/// The file is only read (positional reads), never modified.
 pub fn parse(f: &File, len: u64, head: &[u8]) -> Parsed {
     let Some(kind) = sniff(head) else {
         return Parsed::NotAudio;
@@ -319,6 +422,7 @@ pub fn parse(f: &File, len: u64, head: &[u8]) -> Parsed {
         Kind::W64 => parse_w64(f, len, &mut chunks),
         Kind::Dsf => parse_dsf(f, len, &mut chunks),
         Kind::Dff => parse_dff(f, len, &mut chunks),
+        Kind::Aiff | Kind::Aifc => parse_aiff(f, len, kind, &mut chunks),
     };
     match r {
         Ok(l) => Parsed::Audio(l),
@@ -352,7 +456,7 @@ fn pcm_layout(kind: Kind, wf: WaveFmt, data_off: u64, declared: u64, len: u64, c
     let data_end = data_off + declared.min(present);
     let next = if w64 { (data_off - 24).saturating_add((declared.saturating_add(24)).div_ceil(8) * 8) } else { data_end + (declared & 1) };
     let next = next.max(data_end).min(len);
-    trailing_chunks(f, next, len, w64, false, &mut chunks, &mut notes);
+    trailing_chunks(f, next, len, if w64 { Style::W64 } else { Style::Riff }, &mut chunks, &mut notes);
     Ok(Layout {
         kind,
         codec: wf.codec,
@@ -616,7 +720,7 @@ fn parse_dff(f: &File, len: u64, chunks: &mut Vec<Chunk>) -> Result<Layout, Stri
                 }
                 let audio_len = frames * nch as u64;
                 let mut chunks = std::mem::take(chunks);
-                trailing_chunks(f, (data_off + avail + (avail & 1)).min(len), len, false, true, &mut chunks, &mut notes);
+                trailing_chunks(f, (data_off + avail + (avail & 1)).min(len), len, Style::Dff, &mut chunks, &mut notes);
                 return Ok(Layout {
                     kind: Kind::Dff,
                     codec: "DSD (MSB first)".into(),
@@ -642,7 +746,160 @@ fn parse_dff(f: &File, len: u64, chunks: &mut Vec<Chunk>) -> Result<Layout, Stri
     }
 }
 
-/// First bytes of a file (for sniffing).
+/// An 80-bit IEEE extended number (the AIFF sample rate) as `f64`, like the CLI's
+/// `get_extended()`.
+fn extended(b: &[u8]) -> f64 {
+    let exp = be16(b, 0);
+    let mant = u64::from_be_bytes(b[2..10].try_into().unwrap());
+    let sign = if exp & 0x8000 != 0 { -1.0 } else { 1.0 };
+    mant as f64 * 2f64.powi((exp & 0x7fff) as i32 - 16446) * sign
+}
+
+/// AIFF and AIFF-C, with the checks and the configuration of the CLI's aiff.c: `NONE`
+/// (and AIFF without a compression type) is big-endian PCM, `sowt` little-endian PCM,
+/// `fl32` / `FL32` big-endian 32-bit float; 8-bit samples are signed; any other
+/// compression type is unsupported. The sound data starts after the `SSND` chunk's
+/// `offset` bytes (stored in the header, as the CLI does).
+fn parse_aiff(f: &File, len: u64, kind: Kind, chunks: &mut Vec<Chunk>) -> Result<Layout, String> {
+    struct Comm {
+        channels: u32,
+        frames: u32,
+        sample_size: u32,
+        rate: u32,
+        big_endian: bool,
+        float: bool,
+        codec: String,
+    }
+    let mut notes = Vec::new();
+    let name = kind.name();
+    let mut pos = 12u64;
+    let mut comm: Option<Comm> = None;
+    loop {
+        if pos + 8 > len {
+            return Err(format!("{name}: no SSND chunk (file ends at {len} inside the header)"));
+        }
+        let h = read_vec(f, pos, 8).map_err(|e| e.to_string())?;
+        let id = fourcc(&h[..4]);
+        let size = be32(&h, 4) as u64;
+        match &h[..4] {
+            b"COMM" => {
+                if comm.is_some() {
+                    return Err(format!("{name}: two COMM chunks"));
+                }
+                if !(18..=4096).contains(&size) || pos + 8 + size > len {
+                    return Err(format!("{name}: COMM chunk of {size} bytes"));
+                }
+                let d = read_vec(f, pos + 8, size as usize).map_err(|e| e.to_string())?;
+                let channels = be16(&d, 0);
+                let frames = be32(&d, 2);
+                let sample_size = be16(&d, 6);
+                let rate = extended(&d[8..18]);
+                let ctype: [u8; 4] = if size >= 22 { d[18..22].try_into().unwrap() } else { *b"NONE" };
+                let codec = if size >= 22 { format!("{name} '{}'", fourcc(&ctype)) } else { format!("{name} PCM") };
+                let unsupported = |why: String| Err(format!("{codec}: {why}"));
+                let (big_endian, float) = match &ctype {
+                    b"NONE" | b"none" => (true, false),
+                    b"FL32" | b"fl32" => (true, true),
+                    b"SOWT" | b"sowt" => (false, false),
+                    _ => return unsupported("compressed or unknown compression type (only NONE, sowt and fl32 are uncompressed)".into()),
+                };
+                if !(rate > 0.0 && rate <= 16_777_215.0) {
+                    return unsupported(format!("sample rate {rate}"));
+                }
+                if float && sample_size != 32 {
+                    return unsupported(format!("{sample_size}-bit float (WavPack codes 32-bit float only)"));
+                }
+                if channels == 0 || channels > MAX_CHANS {
+                    return unsupported(format!("{channels} channels"));
+                }
+                if !(1..=32).contains(&sample_size) {
+                    return unsupported(format!("{sample_size} bits per sample"));
+                }
+                if rate != rate.floor() {
+                    notes.push(format!("non-integral sample rate {rate} is stored rounded (as the CLI does)"));
+                }
+                let rate = if rate < 1.0 { 1 } else { (rate + 0.5).floor() as u32 };
+                comm = Some(Comm { channels, frames, sample_size, rate, big_endian, float, codec });
+            }
+            b"SSND" => {
+                chunks.push(Chunk { id, offset: pos, size });
+                let Some(c) = comm else {
+                    return Err(format!("{name}: SSND chunk before the COMM chunk"));
+                };
+                if size < 8 || pos + 16 > len {
+                    return Err(format!("{name}: SSND chunk too small"));
+                }
+                let d = read_vec(f, pos + 8, 8).map_err(|e| e.to_string())?;
+                let (offset, block_size) = (be32(&d, 0) as u64, be32(&d, 4) as u64);
+                let bytes = c.sample_size.div_ceil(8);
+                let fb = bytes as u64 * c.channels as u64;
+                if offset > 65536 || (block_size != 0 && block_size != fb) {
+                    return Err(format!("{}: SSND offset {offset} / block size {block_size} (unsupported alignment)", c.codec));
+                }
+                let data_off = pos + 16 + offset;
+                if data_off > len {
+                    return Err(format!("{name}: SSND offset beyond the end of the file"));
+                }
+                let declared = size.saturating_sub(8 + offset);
+                let present = len - data_off;
+                let mut avail = declared;
+                if declared > present {
+                    notes.push(format!("sound data truncated: {declared} bytes declared, {present} present"));
+                    avail = present;
+                }
+                let frames = avail / fb;
+                if frames == 0 {
+                    return Err(format!("{name}: no complete audio frame in the SSND chunk"));
+                }
+                if frames != c.frames as u64 {
+                    notes.push(format!("COMM says {} frames, the SSND chunk holds {frames}", c.frames));
+                }
+                if avail % fb != 0 {
+                    notes.push(format!("{} bytes of a partial frame at the end of the sound data (stored in the trailer)", avail % fb));
+                }
+                let mut chunks = std::mem::take(chunks);
+                let next = (pos + 8 + size + (size & 1)).max(data_off + avail).min(len);
+                trailing_chunks(f, next, len, Style::Aiff, &mut chunks, &mut notes);
+                let mut qmode = if c.big_endian { wavpack_rs::qmode::BIG_ENDIAN } else { 0 };
+                if c.sample_size <= 8 {
+                    qmode |= wavpack_rs::qmode::SIGNED_BYTES;
+                }
+                let n = c.channels;
+                let channel_mask = if n <= 2 {
+                    0x5 - n
+                } else if n <= 18 {
+                    (1u32 << n) - 1
+                } else {
+                    0x3ffff
+                };
+                let fmt = if c.float { SampleFmt::Float32 { big_endian: true } } else { SampleFmt::Pcm { bytes, big_endian: c.big_endian, signed_bytes: true } };
+                return Ok(Layout {
+                    kind,
+                    codec: c.codec,
+                    format_tag: 0,
+                    fmt,
+                    channels: n,
+                    channel_mask,
+                    bits: if c.float { 32 } else { c.sample_size },
+                    rate: c.rate,
+                    wv_rate: c.rate,
+                    qmode,
+                    audio_off: data_off,
+                    audio_len: frames * fb,
+                    frames,
+                    file_len: len,
+                    chunks,
+                    notes,
+                });
+            }
+            _ => {}
+        }
+        chunks.push(Chunk { id, offset: pos, size });
+        pos += 8 + size + (size & 1);
+    }
+}
+
+/// First bytes of a file (for [`sniff`] and [`parse`]).
 pub fn head(f: &File) -> Vec<u8> {
     let mut b = vec![0u8; 64];
     let n = read_at_full(f, &mut b, 0).unwrap_or(0);

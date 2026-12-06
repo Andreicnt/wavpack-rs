@@ -1,0 +1,17 @@
+[package]
+name = "wavpack-cffi"
+version.workspace = true
+edition.workspace = true
+authors = ["Andrei Constantinescu", "Claude (Anthropic)"]
+license = "BSD-3-Clause"
+publish = false
+description = "Minimal streaming bindings to libwavpack 5.8.1 (C), built from source and linked statically, for cross-checking wavpack-rs against the reference"
+repository = "https://github.com/Andreicnt/wavpack-rs"
+build = "build.rs"
+
+# libwavpack (C) is linked statically, built from its source tree
+# (WAVPACK_SRC=/path/to/wavpack-5.8.1), or from WAVPACK_STATIC_LIB_DIR, or from the system
+# via pkg-config. See build.rs.
+
+[dependencies]
+wavpack-rs = { path = "../wavpack-rs", version = "0.2.0" }

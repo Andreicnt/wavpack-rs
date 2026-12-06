@@ -1,14 +1,18 @@
 # wavpack-rs workspace
 [workspace]
 resolver = "2"
-# wavpack-rs:     pure-Rust WavPack codec (no C, no FFI).
-# wavpack-oracle: TEST-ONLY, links libwavpack (C) as a differential oracle.
-# wvcrosscheck:   TEST tool: wavpack-rs vs libwavpack on real audio files.
-members = ["wavpack-rs", "wavpack-oracle", "wvcrosscheck"]
+# wavpack-rs:        pure-Rust WavPack codec (no C, no FFI).
+# wavpack-container: audio containers (WAV/BWF/RF64/BW64/W64/AIFF/AIFF-C/DSF/DSDIFF) split
+#                    into wrapper header + audio + trailer like the wavpack CLI; sample
+#                    conversions. Pure Rust.
+# wavpack-cffi:      minimal streaming bindings to libwavpack (C), for cross-checks.
+# wavpack-oracle:    TEST-ONLY, links libwavpack (C) as a differential oracle.
+# wvcrosscheck:      TEST tool: wavpack-rs vs libwavpack on real audio files.
+members = ["wavpack-rs", "wavpack-container", "wavpack-cffi", "wavpack-oracle", "wvcrosscheck"]
 
 [workspace.package]
 edition = "2021"
-version = "0.1.2"
+version = "0.2.0"
 
 [profile.release]
 debug = 1

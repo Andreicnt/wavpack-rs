@@ -10,8 +10,6 @@
 //! must have the original's SHA-256. See README.md.
 
 mod check;
-mod container;
-mod ffi;
 mod io;
 mod pcm;
 mod report;
@@ -25,6 +23,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use check::{Ctx, ModeSpec, Outcome};
+use wavpack_cffi as ffi;
+use wavpack_container as container;
 
 const USAGE: &str = "\
 usage: wvcrosscheck [options] --tmp DIR --report FILE.json --summary FILE.md PATH...
@@ -227,7 +227,7 @@ fn environment() -> Value {
         "simd": simd(),
         "os": os_name(),
         "rustc": env!("WVX_RUSTC"),
-        "libwavpack": format!("{} ({})", ffi::library_version(), env!("WVX_LIB_KIND")),
+        "libwavpack": format!("{} ({})", ffi::library_version(), ffi::LIB_KIND),
         "libwavpack_x86_64_asm": ffi::asm_status().unwrap_or_else(|e| die(&format!("libwavpack: {e}"))),
         "host": "",
     })
@@ -263,7 +263,7 @@ fn glob_any(pats: &[String], path: &str) -> bool {
     })
 }
 
-const AUDIO_EXT: &[&str] = &["wav", "bwf", "rf64", "w64", "dsf", "dff", "wave"];
+const AUDIO_EXT: &[&str] = &["wav", "bwf", "rf64", "w64", "dsf", "dff", "wave", "aif", "aiff", "aifc"];
 
 struct Cand {
     path: PathBuf,

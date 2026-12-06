@@ -94,9 +94,14 @@ struct State {
     expected_index: i64,
     first_hdr: Option<BlockHeader>,
     non_audio_before: u32,
+    /// metadata-only blocks accepted before the first audio block
+    max_leading: u32,
     decoded: u64,
     have_wvc: bool,
 }
+
+/// Metadata-only blocks libwavpack's reader accepts before the first audio block.
+pub(crate) const MAX_LEADING_METADATA_BLOCKS: u32 = 17;
 
 impl State {
     fn new(have_wvc: bool) -> State {
@@ -107,6 +112,7 @@ impl State {
             expected_index: 0,
             first_hdr: None,
             non_audio_before: 0,
+            max_leading: MAX_LEADING_METADATA_BLOCKS,
             decoded: 0,
             have_wvc,
         }
@@ -122,7 +128,7 @@ impl State {
             decode_block(b.data, None, &mut self.ctx, &b.hdr)?;
             if self.info.is_none() {
                 self.non_audio_before += 1;
-                if self.non_audio_before > 17 {
+                if self.non_audio_before > self.max_leading {
                     return Err(Error::Corrupt("no audio blocks"));
                 }
             }
@@ -386,6 +392,17 @@ impl StreamDecoder {
     /// The wrapper header read so far (complete once samples have come out).
     pub fn wrapper_header(&self) -> &[u8] {
         self.st.header()
+    }
+
+    /// Accept up to `n` metadata-only blocks before the first audio block (default 17,
+    /// libwavpack's limit, which is reached by a wrapper header of about 17 MB: the header
+    /// is stored in blocks of 1,000,000 bytes). A larger limit lets this decoder read
+    /// streams whose header is larger than libwavpack can read back (an encoder writes
+    /// them without complaint); such streams are then decodable by wavpack-rs only. The
+    /// header is held in memory, so the limit also bounds the memory a damaged or hostile
+    /// stream can make the decoder use. Call it before the first [`StreamDecoder::write`].
+    pub fn set_max_leading_metadata_blocks(&mut self, n: u32) {
+        self.st.max_leading = n;
     }
 
     /// Frames (samples per channel) decoded so far.

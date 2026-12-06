@@ -1,11 +1,43 @@
 // Copyright (c) 2026 Andrei Constantinescu and Claude (Anthropic)
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Minimal streaming bindings to libwavpack (C): an encoder that hands out finished blocks
-//! and a decoder that reads a `.wv` file through a seekable reader. Only the functions
-//! wvcrosscheck needs are declared (by hand, no bindgen).
+//! Minimal streaming bindings to libwavpack 5.8.1 (C), for cross-checking wavpack-rs: an
+//! encoder that hands out finished blocks and a decoder that reads a `.wv` file through a
+//! seekable reader. Only the functions needed for that are declared (by hand, no bindgen).
+//!
+//! The library is linked by `build.rs`: compiled from source and linked statically with
+//! `WAVPACK_SRC=/path/to/wavpack-5.8.1` (recommended), or the static `libwavpack.a` in
+//! `WAVPACK_STATIC_LIB_DIR`, or the system library found with `pkg-config`. See the
+//! wvcrosscheck README.
 
 #![allow(non_camel_case_types, non_snake_case)]
+#![warn(missing_docs)]
+
+/// How libwavpack is linked, e.g. `static, built from source (5.8.1)`.
+pub const LIB_KIND: &str = env!("WVX_LIB_KIND");
+/// Whether the linked libwavpack was built with the x86-64 assembly: `yes`, `no` or
+/// `unknown` (a system library; see [`lib_has_asm_log2buffer`]).
+pub const LIB_ASM: &str = env!("WVX_LIB_ASM");
+
+/// Read `buf.len()` bytes at `off` (fewer only at the end of the file).
+fn read_at_full(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    let mut n = 0;
+    while n < buf.len() {
+        #[cfg(unix)]
+        let r = f.read_at(&mut buf[n..], off + n as u64);
+        #[cfg(windows)]
+        let r = std::os::windows::fs::FileExt::seek_read(f, &mut buf[n..], off + n as u64);
+        match r {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
@@ -311,7 +343,7 @@ impl FileReader {
             if !in_buf {
                 let want = (1usize << 20).min((self.len - self.pos) as usize);
                 self.buf.resize(want, 0);
-                let got = crate::io::read_at_full(&self.file, &mut self.buf, self.pos).unwrap_or(0);
+                let got = read_at_full(&self.file, &mut self.buf, self.pos).unwrap_or(0);
                 self.buf.truncate(got);
                 self.buf_start = self.pos;
                 if got == 0 {

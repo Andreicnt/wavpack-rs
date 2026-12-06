@@ -187,7 +187,7 @@ fn describe(rec: &mut serde_json::Map<String, Value>, l: &Layout) {
     rec.insert("channel_mask".into(), json!(format!("0x{:x}", l.channel_mask)));
     rec.insert("bits".into(), json!(l.bits));
     rec.insert("bytes_per_sample".into(), json!(l.bytes_per_sample()));
-    rec.insert("float".into(), json!(l.fmt == SampleFmt::Float32));
+    rec.insert("float".into(), json!(l.is_float()));
     rec.insert("dsd".into(), json!(l.is_dsd()));
     rec.insert("rate".into(), json!(l.rate));
     rec.insert("frames".into(), json!(l.frames));
@@ -275,8 +275,8 @@ enum ModeRun {
 /// them in).
 fn encode_config(l: &Layout, m: &ModeSpec, ext: &str, full_bits: bool, log2_portable: bool) -> EncodeConfig {
     let (bits, bytes, float) = match l.fmt {
-        SampleFmt::Pcm { bytes } => (if full_bits { bytes * 8 } else { l.bits }, bytes, false),
-        SampleFmt::Float32 => (32, 4, true),
+        SampleFmt::Pcm { bytes, .. } => (if full_bits { bytes * 8 } else { l.bits }, bytes, false),
+        SampleFmt::Float32 { .. } => (32, 4, true),
         SampleFmt::Dsd { .. } => (8, 1, false),
     };
     let mut cfg = EncodeConfig::new(l.channels, bits, bytes, float, l.wv_rate, m.mode);
@@ -311,7 +311,7 @@ fn run_mode(ctx: &Ctx, f: &File, l: &Layout, m: &ModeSpec, cfg: &EncodeConfig, f
         h.update(header);
     }
     let pad_mask: i32 = match l.fmt {
-        SampleFmt::Pcm { bytes } if !full_bits && l.bits < bytes * 8 => ((1u64 << (bytes * 8 - l.bits)) - 1) as i32,
+        SampleFmt::Pcm { bytes, .. } if !full_bits && l.bits < bytes * 8 => ((1u64 << (bytes * 8 - l.bits)) - 1) as i32,
         _ => 0,
     };
     let mut renc = StreamEncoder::new(cfg, l.frames).map_err(|e| format!("wavpack-rs encoder: {e}"))?;
@@ -582,7 +582,7 @@ fn region(l: &Layout, off: Option<u64>) -> Option<String> {
 
 /// Significant bits of the largest sample magnitude in a frame range of the source.
 fn significant_bits(f: &File, l: &Layout, index: u64, frames: u64, full_bits: bool) -> Option<u32> {
-    if l.is_dsd() || l.fmt == SampleFmt::Float32 || frames == 0 || index + frames > l.frames {
+    if l.is_dsd() || l.is_float() || frames == 0 || index + frames > l.frames {
         return None;
     }
     let fb = l.frame_bytes();

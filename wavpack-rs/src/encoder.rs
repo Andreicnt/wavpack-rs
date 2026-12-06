@@ -120,6 +120,26 @@ pub struct EncodeConfig {
     /// an `ID_ALT_EXTENSION` sub-block like `WavpackSetFileInformation()` does (only if
     /// shorter than 8 bytes, as in libwavpack). `None` = not stored.
     pub file_extension: Option<String>,
+    /// Application metadata: extra sub-blocks stored right after the wrapper header (in the
+    /// first block, or in the metadata-only block that ends the header when the header is
+    /// large), in the order given. Every WavPack decoder skips them: each id must be in
+    /// `0x30..=0x3e`, i.e. have `ID_OPTIONAL_DATA` (`0x20`) set and lie outside the ids
+    /// libwavpack 5.8.1 defines (`0x20..=0x2f`). Consecutive entries with the same id are
+    /// merged into one sub-block (as libwavpack merges wrapper data), and the data is split
+    /// over several blocks only if the metadata waiting to be written exceeds 1,000,000
+    /// bytes. Empty by default (the stream is then exactly libwavpack's).
+    ///
+    /// ```
+    /// use wavpack_rs::{EncodeConfig, Mode};
+    ///
+    /// let mut cfg = EncodeConfig::new(1, 16, 2, false, 44_100, Mode::Default);
+    /// cfg.extra_metadata = vec![(0x3e, b"my application data".to_vec())];
+    /// let wv = wavpack_rs::encode_with(&[1, 2, 3, 4], &cfg)?;
+    /// assert!(wv.windows(19).any(|w| w == b"my application data"));
+    /// assert_eq!(wavpack_rs::decode(&wv)?.0, [1, 2, 3, 4]);
+    /// # Ok::<(), wavpack_rs::Error>(())
+    /// ```
+    pub extra_metadata: Vec<(u8, Vec<u8>)>,
     /// Reproduce libwavpack's portable C build instead of its x86-64 assembly build
     /// (default `false`: the x86-64 assembly).
     ///
@@ -185,6 +205,7 @@ impl EncodeConfig {
             float_norm_exp: if float { 127 } else { 0 },
             file_format: 0,
             file_extension: None,
+            extra_metadata: Vec::new(),
             log2_portable: false,
         }
     }
@@ -419,6 +440,43 @@ impl StreamEncoder {
         })
     }
 
+    /// Set the MD5 sum stored at the end of the stream (by [`StreamEncoder::finish`]),
+    /// replacing [`EncodeConfig::md5`]. This is libwavpack's `WavpackStoreMD5Sum()`: the sum
+    /// of the audio is usually known only after the last sample, while the configuration
+    /// must say from the start that one will be stored (`CONFIG_MD5_CHECKSUM` is recorded
+    /// in the first block). So the encoder must have been created with `md5: Some(..)` (any
+    /// value, e.g. zeros); the bytes are then the same as if the final sum had been given
+    /// up front.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidConfig`] if the configuration had no MD5 sum.
+    ///
+    /// ```
+    /// use wavpack_rs::{EncodeConfig, Mode, StreamEncoder};
+    ///
+    /// let pcm: Vec<i32> = (0..2000).map(|i| (i % 50) * 100).collect();
+    /// let mut cfg = EncodeConfig::new(1, 16, 2, false, 44_100, Mode::Default);
+    /// cfg.md5 = Some([0; 16]);
+    /// let mut enc = StreamEncoder::new(&cfg, 2000)?;
+    /// let mut wv = Vec::new();
+    /// enc.write(&pcm, &mut wv)?;
+    /// enc.set_md5([7; 16])?;
+    /// enc.finish(&mut wv)?;
+    /// cfg.md5 = Some([7; 16]);
+    /// assert_eq!(wv, wavpack_rs::encode_with(&pcm, &cfg)?);
+    /// # Ok::<(), wavpack_rs::Error>(())
+    /// ```
+    pub fn set_md5(&mut self, md5: [u8; 16]) -> Result<(), Error> {
+        match self.cfg.md5.as_mut() {
+            Some(m) => {
+                *m = md5;
+                Ok(())
+            }
+            None => Err(Error::InvalidConfig("set_md5 needs an encoder configured with an MD5 sum")),
+        }
+    }
+
     /// Frames given to [`StreamEncoder::write`] so far.
     pub fn frames_written(&self) -> u64 {
         self.fed_frames
@@ -516,6 +574,9 @@ fn prepare(cfg: &EncodeConfig, total_samples: i64, out: &mut Vec<u8>) -> Result<
     }
     if total_samples <= 0 {
         return Err(Error::InvalidConfig("no samples"));
+    }
+    if cfg.extra_metadata.iter().any(|(id, _)| !(0x30..=0x3e).contains(id)) {
+        return Err(Error::InvalidConfig("extra metadata ids must be in 0x30..=0x3e"));
     }
     if total_samples > (1i64 << 40) - 257 {
         return Err(Error::InvalidConfig("too many samples"));
@@ -820,6 +881,9 @@ fn prepare(cfg: &EncodeConfig, total_samples: i64, out: &mut Vec<u8>) -> Result<
     if let Some(h) = &cfg.wrapper_header {
         let id = if cfg.file_format != 0 { ID_ALT_HEADER } else { ID_RIFF_HEADER };
         add_to_metadata(&mut ctx, id, h, out);
+    }
+    for (id, data) in &cfg.extra_metadata {
+        add_to_metadata(&mut ctx, *id, data, out);
     }
 
     // WavpackPackInit(): "16384 bytes still leaves plenty of room for audio in this block

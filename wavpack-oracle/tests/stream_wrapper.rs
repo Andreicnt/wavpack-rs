@@ -200,3 +200,87 @@ fn stream_decoder_equals_whole() {
         }
     }
 }
+
+/// `EncodeConfig::extra_metadata` (application sub-blocks in `0x30..=0x3e`): with an empty
+/// list the stream is libwavpack's; with data, libwavpack and wavpack-rs both skip it and
+/// return the same samples, wrapper and MD5 sum, for small and multi-block headers, and the
+/// data is in the stream verbatim.
+#[test]
+fn extra_metadata_is_skipped_by_both_decoders() {
+    let samples = pcm(2, 40_000, 5);
+    for &h in &[44usize, 20_000, 1_500_000] {
+        let header = bytes(h, h as u64);
+        let trailer = bytes(3_001, 77);
+        let mut cfg = EncodeConfig::new(2, 16, 2, false, 44_100, Mode::High);
+        cfg.log2_portable = wavpack_oracle::log2_portable();
+        cfg.wrapper_header = Some(header.clone());
+        cfg.wrapper_trailer = Some(trailer.clone());
+        cfg.md5 = Some([0x11; 16]);
+        let plain = wavpack_rs::encode_with(&samples, &cfg).unwrap();
+        assert!(plain == oracle_encode(&samples, &cfg).unwrap().0, "no extra metadata: libwavpack's stream");
+        let app: Vec<u8> = (0..301u32).map(|i| (i * 13) as u8).collect();
+        cfg.extra_metadata = vec![(0x3e, app.clone())];
+        let rs = wavpack_rs::encode_with(&samples, &cfg).unwrap();
+        assert!(rs.windows(app.len()).any(|w| w == app.as_slice()));
+        let (dec, info) = wavpack_rs::decode(&rs).unwrap();
+        assert_eq!(dec, samples);
+        assert!(info.riff_header == header && info.riff_trailer == trailer);
+        assert_eq!(info.md5, Some([0x11; 16]));
+        let o = oracle_decode(&rs, None, OPEN_WRAPPER).unwrap();
+        assert_eq!(o.errors, 0);
+        assert_eq!(o.samples, samples);
+        assert_eq!(o.md5, Some([0x11; 16]));
+        let mut whole = header.clone();
+        whole.extend_from_slice(&trailer);
+        assert_eq!(o.wrapper, whole, "header {h}");
+    }
+    let mut cfg = EncodeConfig::new(1, 16, 2, false, 44_100, Mode::Default);
+    for id in [0x00u8, 0x21, 0x2f, 0x3f, 0x7e] {
+        cfg.extra_metadata = vec![(id, vec![1, 2])];
+        assert!(wavpack_rs::encode_with(&[1, 2, 3], &cfg).is_err(), "id {id:#x} must be refused");
+    }
+}
+
+/// `StreamEncoder::set_md5` gives the stream libwavpack makes when the MD5 sum is stored
+/// at the end (`WavpackStoreMD5Sum()`), and is refused without `md5` in the configuration.
+#[test]
+fn stream_encoder_set_md5() {
+    let samples = pcm(2, 50_000, 6);
+    let mut cfg = EncodeConfig::new(2, 16, 2, false, 44_100, Mode::Default);
+    cfg.log2_portable = wavpack_oracle::log2_portable();
+    cfg.md5 = Some([0; 16]);
+    let mut enc = StreamEncoder::new(&cfg, 50_000).unwrap();
+    let mut wv = Vec::new();
+    for piece in samples.chunks(7_000 * 2) {
+        enc.write(piece, &mut wv).unwrap();
+    }
+    enc.set_md5([0xab; 16]).unwrap();
+    enc.finish(&mut wv).unwrap();
+    cfg.md5 = Some([0xab; 16]);
+    assert!(wv == oracle_encode(&samples, &cfg).unwrap().0);
+    cfg.md5 = None;
+    let mut enc = StreamEncoder::new(&cfg, 50_000).unwrap();
+    assert!(enc.set_md5([1; 16]).is_err());
+}
+
+/// A header needing more than 17 metadata-only blocks: refused by default (as libwavpack
+/// does), decoded with `set_max_leading_metadata_blocks`.
+#[test]
+fn leading_metadata_limit_option() {
+    let samples = pcm(1, 10_000, 7);
+    let header = bytes(18_500_000, 3);
+    let mut cfg = EncodeConfig::new(1, 16, 2, false, 44_100, Mode::Fast);
+    cfg.wrapper_header = Some(header.clone());
+    let wv = wavpack_rs::encode_with(&samples, &cfg).unwrap();
+    assert!(wavpack_rs::decode(&wv).is_err());
+    let mut d = StreamDecoder::new();
+    let mut out = Vec::new();
+    assert!(d.write(&wv, &mut out).is_err());
+    let mut d = StreamDecoder::new();
+    d.set_max_leading_metadata_blocks(1000);
+    let mut out = Vec::new();
+    d.write(&wv, &mut out).unwrap();
+    assert_eq!(d.wrapper_header(), header.as_slice());
+    d.finish().unwrap();
+    assert_eq!(out, samples);
+}

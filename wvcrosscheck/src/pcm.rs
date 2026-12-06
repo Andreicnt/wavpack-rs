@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Andrei Constantinescu and Claude (Anthropic)
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Audio bytes <-> WavPack samples (the conversions the wavpack CLI makes), and the
+//! Audio bytes <-> WavPack samples (from wavpack-container), and the
 //! verification of rebuilt files (SHA-256 plus per-MiB hashes that locate the first
 //! differing byte without re-reading the whole source).
 
@@ -9,88 +9,8 @@ use std::fs::File;
 
 use sha2::{Digest, Sha256};
 
-use crate::container::SampleFmt;
 
-const DSF_BLOCK: usize = 4096;
-
-/// Bit-reversed bytes (DSD LSB-first <-> MSB-first).
-fn rev(b: u8) -> u8 {
-    b.reverse_bits()
-}
-
-/// Audio bytes (a whole number of frames; for DSF a whole number of 4096-byte block groups)
-/// to interleaved samples in libwavpack's conventions.
-pub fn to_samples(fmt: SampleFmt, channels: usize, bytes: &[u8], out: &mut Vec<i32>) {
-    out.clear();
-    match fmt {
-        SampleFmt::Pcm { bytes: 1 } => out.extend(bytes.iter().map(|&b| b as i32 - 128)),
-        SampleFmt::Pcm { bytes: 2 } => out.extend(bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as i32)),
-        SampleFmt::Pcm { bytes: 3 } => out.extend(bytes.chunks_exact(3).map(|c| i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8)),
-        SampleFmt::Pcm { .. } | SampleFmt::Float32 => out.extend(bytes.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))),
-        SampleFmt::Dsd { lsb_first, dsf_blocks: false } => out.extend(bytes.iter().map(|&b| (if lsb_first { rev(b) } else { b }) as i32)),
-        SampleFmt::Dsd { lsb_first, dsf_blocks: true } => {
-            // per-channel 4096-byte blocks -> interleaved bytes
-            let g = DSF_BLOCK * channels;
-            out.reserve(bytes.len());
-            for grp in bytes.chunks_exact(g) {
-                for i in 0..DSF_BLOCK {
-                    for c in 0..channels {
-                        let b = grp[c * DSF_BLOCK + i];
-                        out.push((if lsb_first { rev(b) } else { b }) as i32);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The inverse of [`to_samples`]: appends the bytes of `samples` to `out`. For DSF,
-/// `samples` must be a whole number of 4096-frame groups.
-pub fn from_samples(fmt: SampleFmt, channels: usize, samples: &[i32], out: &mut Vec<u8>) {
-    match fmt {
-        SampleFmt::Pcm { bytes: 1 } => out.extend(samples.iter().map(|&s| (s + 128) as u8)),
-        SampleFmt::Pcm { bytes: 2 } => {
-            out.reserve(samples.len() * 2);
-            for &s in samples {
-                out.extend_from_slice(&(s as i16).to_le_bytes());
-            }
-        }
-        SampleFmt::Pcm { bytes: 3 } => {
-            out.reserve(samples.len() * 3);
-            for &s in samples {
-                out.extend_from_slice(&s.to_le_bytes()[..3]);
-            }
-        }
-        SampleFmt::Pcm { .. } | SampleFmt::Float32 => {
-            out.reserve(samples.len() * 4);
-            for &s in samples {
-                out.extend_from_slice(&s.to_le_bytes());
-            }
-        }
-        SampleFmt::Dsd { lsb_first, dsf_blocks: false } => out.extend(samples.iter().map(|&s| if lsb_first { rev(s as u8) } else { s as u8 })),
-        SampleFmt::Dsd { lsb_first, dsf_blocks: true } => {
-            let g = DSF_BLOCK * channels;
-            for grp in samples.chunks_exact(g) {
-                let base = out.len();
-                out.resize(base + g, 0);
-                for i in 0..DSF_BLOCK {
-                    for c in 0..channels {
-                        let b = grp[i * channels + c] as u8;
-                        out[base + c * DSF_BLOCK + i] = if lsb_first { rev(b) } else { b };
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Frames that [`from_samples`] needs together (4096 for DSF blocks, else 1).
-pub fn frame_granule(fmt: SampleFmt) -> usize {
-    match fmt {
-        SampleFmt::Dsd { dsf_blocks: true, .. } => DSF_BLOCK,
-        _ => 1,
-    }
-}
+pub use wavpack_container::samples::{frame_granule, from_samples, to_samples};
 
 /// Size of the pieces the per-MiB hashes are taken over.
 pub const PIECE: usize = 1 << 20;

@@ -10,11 +10,16 @@ readme = "README.md"
 repository = "https://github.com/Andreicnt/wavpack-rs"
 build = "build.rs"
 
-# libwavpack (C) is linked either statically, built from its source tree
+# libwavpack (C) is linked by wavpack-cffi: statically, built from its source tree
 # (WAVPACK_SRC=/path/to/wavpack-5.8.1), or from the system via pkg-config. See README.md.
 
 [dependencies]
 wavpack-rs = { path = "../wavpack-rs" }
+wavpack-container = { path = "../wavpack-container" }
+wavpack-cffi = { path = "../wavpack-cffi" }
 sha2 = "0.10"
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+wavpack-container = { path = "../wavpack-container", features = ["testfiles"] }

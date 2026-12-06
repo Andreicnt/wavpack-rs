@@ -1,58 +1,15 @@
 // Copyright (c) 2026 Andrei Constantinescu and Claude (Anthropic)
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! File access: read-only source opening (without touching atime where the OS allows),
-//! positional reads, anonymous temporary files, free space, priorities.
+//! File access: read-only source opening and positional reads (from wavpack-container),
+//! anonymous temporary files, free space, priorities.
 
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-#[cfg(unix)]
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
-/// Open a source file read-only. On Linux `O_NOATIME` is tried first (allowed for the
-/// file's owner and root) so that reading does not change the access time.
-pub fn open_source(path: &Path) -> io::Result<File> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NOATIME | libc::O_NOFOLLOW).open(path) {
-            return Ok(f);
-        }
-    }
-    #[cfg(unix)]
-    {
-        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
-    }
-    #[cfg(not(unix))]
-    {
-        OpenOptions::new().read(true).open(path)
-    }
-}
-
-/// Read `buf.len()` bytes at `off` (fewer only at the end of the file).
-pub fn read_at_full(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match f.read_at(&mut buf[n..], off + n as u64) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(n)
-}
-
-/// Read exactly `len` bytes at `off` into a new vector (error if the file is shorter).
-pub fn read_vec(f: &File, off: u64, len: usize) -> io::Result<Vec<u8>> {
-    let mut v = vec![0u8; len];
-    let n = read_at_full(f, &mut v, off)?;
-    if n != len {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
-    }
-    Ok(v)
-}
+pub use wavpack_container::io::{open_source, read_at_full, read_vec};
 
 /// Tell the kernel the file is read sequentially / is no longer needed in the page cache.
 pub fn advise(f: &File, sequential: bool) {
