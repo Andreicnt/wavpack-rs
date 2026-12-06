@@ -25,7 +25,7 @@
 //!   input, never on its weights: input samples 1..=8 back (terms 1..=8), a combination of
 //!   the last two (17, 18), or the other channel's current or previous sample (-1..-3). Once
 //!   8 samples are in, it can be read straight from the input; the first 8 samples of each
-//!   pass ([`head`]) take it from the pass's starting history instead, exactly as the C ring
+//!   pass (`pass()`) take it from the pass's starting history instead, exactly as the C ring
 //!   buffer / shift registers would.
 //! * The history a pass leaves behind (which the C code keeps in a ring rotated to its start)
 //!   is again a function of the input ([`finish`]).

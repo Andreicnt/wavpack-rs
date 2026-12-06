@@ -46,7 +46,7 @@ pub(crate) struct Regs {
     pub delta: i32,
     pub wa: i32,
     pub wb: i32,
-    /// samples_A[0], samples_A[1], samples_B[0], samples_B[1]
+    /// `samples_A[0]`, `samples_A[1]`, `samples_B[0]`, `samples_B[1]`
     pub a0: i32,
     pub a1: i32,
     pub b0: i32,

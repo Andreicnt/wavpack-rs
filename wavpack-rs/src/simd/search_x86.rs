@@ -604,11 +604,8 @@ unsafe fn body4<const G: usize, const MONO: bool>(l: &mut Lanes, b: &mut Body) {
 /// `crate::decorr::decorr_mono_buffer` (only the output; the passes' final state is not
 /// kept). Returns false (doing nothing) if the CPU lacks AVX2 or the passes do not fit.
 ///
-/// Every pass is one lane. Within a sample, pass `j`'s input is pass `j - 1`'s output,
-/// `x_j = x_0 - (aw_0 + ... + aw_{j-1})`, where `aw_i = apply_weight(w_i, sam_i)` does not
-/// depend on the current sample (`sam_i` is an earlier input of pass `i`); so all outputs of
-/// a sample are `x_0` minus a prefix sum of the lanes' predictions. Each sample's lane inputs
-/// go to a 16-row ring, from which the next samples' `sam` are gathered.
+/// Every pass is one lane; a pass's prediction source `sam` is one of its own earlier inputs,
+/// so the lanes' inputs go to a 16-row ring from which `sam` is gathered.
 pub fn mono_chain_avx2(buf: &mut [i32], passes: &[DecorrPass]) -> bool {
     if passes.is_empty() || passes.len() > 16 || !passes.iter().all(|p| matches!(p.term, 1..=8 | 17 | 18)) {
         return false;
@@ -628,42 +625,47 @@ pub fn mono_chain_avx2(buf: &mut [i32], passes: &[DecorrPass]) -> bool {
     true
 }
 
-/// Inclusive prefix sum of the 8 lanes (wrapping).
+/// The chain kernel, skewed: at step `u`, lane (pass) `j` works on sample `u - j`, so its
+/// input is lane `j - 1`'s output of the previous step (a lane shift of the previous
+/// outputs) and only the weight update chains are left on the critical path. The first `K - 1` steps take the not yet started lanes' inputs from
+/// their starting history (and leave their weights alone); after the last sample, lanes run
+/// on garbage that is never used.
 ///
-/// # Safety
-/// The CPU must support AVX2.
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn prefix8(x: __m256i) -> __m256i {
-    let x = _mm256_add_epi32(x, _mm256_slli_si256::<4>(x));
-    let x = _mm256_add_epi32(x, _mm256_slli_si256::<8>(x));
-    // carry the low half's total (lane 3) into the high half
-    let t = _mm256_shuffle_epi32::<0xff>(_mm256_permute2x128_si256::<0x08>(x, x));
-    _mm256_add_epi32(x, t)
-}
-
 /// # Safety
 /// The CPU must support AVX2; `passes` as checked by `mono_chain_avx2` (`8 * V` lanes).
 #[target_feature(enable = "avx2")]
 unsafe fn mono_chain8<const V: usize>(buf: &mut [i32], passes: &[DecorrPass]) {
     const ROWS: usize = 16;
     let width = 8 * V;
+    let k = passes.len();
+    let len = buf.len();
+    // the ring of the lanes' inputs by step; rows of steps -8..-1 and the prologue rows hold
+    // each lane's starting history (`hist(j, q)`: its input at sample q < 0)
     let mut ring = [0i32; ROWS * 16];
+    let mut pro = [0i32; 16 * 16];
     let (mut w, mut delta, mut tau, mut kind) = ([0i32; 16], [0i32; 16], [1i32; 16], [0i32; 16]);
+    let hist = |p: &DecorrPass, q: i32| -> i32 {
+        match p.term {
+            17 | 18 if q >= -2 => p.samples_a[(-1 - q) as usize],
+            t @ 1..=8 if q >= -t => p.samples_a[(q + t) as usize],
+            _ => 0,
+        }
+    };
     for (j, p) in passes.iter().enumerate() {
         w[j] = p.weight_a;
         delta[j] = p.delta;
-        let row = |q: i32| (q + ROWS as i32) as usize * width;
         match p.term {
-            17 | 18 => {
-                kind[j] = p.term;
-                ring[row(-1) + j] = p.samples_a[0];
-                ring[row(-2) + j] = p.samples_a[1];
-            }
-            t => {
-                tau[j] = t;
-                for q in -t..0 {
-                    ring[row(q) + j] = p.samples_a[(q + t) as usize];
+            17 | 18 => kind[j] = p.term,
+            t => tau[j] = t,
+        }
+        for u in -8..k as i32 - 1 {
+            let q = u - j as i32;
+            if q < 0 {
+                let v = hist(p, q);
+                if u < 0 {
+                    ring[(u + ROWS as i32) as usize * width + j] = v;
+                } else {
+                    pro[u as usize * 16 + j] = v;
                 }
             }
         }
@@ -671,39 +673,50 @@ unsafe fn mono_chain8<const V: usize>(buf: &mut [i32], passes: &[DecorrPass]) {
     let z = _mm256_setzero_si256();
     let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     let shift_in = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
+    let seven = _mm256_set1_epi32(7);
     let mask = _mm256_set1_epi32((ROWS * width - 1) as i32);
-    let mut wv = [z; V];
-    let mut dv = [z; V];
-    let mut cv = [z; V];
-    let mut m17 = [z; V];
-    let mut m18 = [z; V];
+    let (mut wv, mut dv, mut cv, mut m17, mut m18, mut lane_no) = ([z; V], [z; V], [z; V], [z; V], [z; V], [z; V]);
     let mut has = [false; V];
     for v in 0..V {
         let ld = |a: &[i32; 16]| _mm256_loadu_si256(a[v * 8..v * 8 + 8].as_ptr() as *const __m256i);
         wv[v] = ld(&w);
         dv[v] = ld(&delta);
-        // ring index of `sam`: ((r - tau) mod ROWS) * width + lane = (r * width + c) & mask
-        let t = ld(&tau);
-        cv[v] = _mm256_add_epi32(_mm256_mullo_epi32(t, _mm256_set1_epi32(-(width as i32))), _mm256_add_epi32(lanes, _mm256_set1_epi32((v * 8) as i32)));
-        let k = ld(&kind);
-        m17[v] = _mm256_cmpeq_epi32(k, _mm256_set1_epi32(17));
-        m18[v] = _mm256_cmpeq_epi32(k, _mm256_set1_epi32(18));
+        lane_no[v] = _mm256_add_epi32(lanes, _mm256_set1_epi32((v * 8) as i32));
+        // ring index of `sam`: ((u - tau) mod ROWS) * width + lane = (u * width + c) & mask
+        cv[v] = _mm256_add_epi32(_mm256_mullo_epi32(ld(&tau), _mm256_set1_epi32(-(width as i32))), lane_no[v]);
+        let kd = ld(&kind);
+        m17[v] = _mm256_cmpeq_epi32(kd, _mm256_set1_epi32(17));
+        m18[v] = _mm256_cmpeq_epi32(kd, _mm256_set1_epi32(18));
         has[v] = kind[v * 8..v * 8 + 8].iter().any(|&k| k != 0);
     }
-    let last = passes.len() - 1;
-    let out_v = last / 8;
-    let out_lane = _mm256_set1_epi32((last % 8) as i32);
-    let seven = _mm256_set1_epi32(7);
-    for (r, x) in buf.iter_mut().enumerate() {
-        let base = _mm256_set1_epi32((r * width) as i32);
-        let prev = ((r + ROWS - 1) % ROWS) * width;
-        let prev2 = ((r + ROWS - 2) % ROWS) * width;
-        let mut aw = [z; V];
-        let mut sam = [z; V];
+    let out_v = (k - 1) / 8;
+    let out_lane = _mm256_set1_epi32(((k - 1) % 8) as i32);
+    let mut res = [z; V];
+    for u in 0..len + k - 1 {
+        // this step's lane inputs: the new sample, then the previous step's outputs
+        let x0 = _mm256_set1_epi32(if u < len { buf[u] } else { 0 });
+        let mut xin = [z; V];
+        xin[0] = _mm256_blend_epi32::<1>(_mm256_permutevar8x32_epi32(res[0], shift_in), x0);
+        if V == 2 {
+            xin[1] = _mm256_blend_epi32::<1>(_mm256_permutevar8x32_epi32(res[1], shift_in), _mm256_permutevar8x32_epi32(res[0], seven));
+        }
+        let prologue = u + 1 < k;
+        let step = _mm256_set1_epi32(u as i32);
+        if prologue {
+            // lanes not started yet (lane > u): inputs from the starting history
+            for v in 0..V {
+                let h = _mm256_loadu_si256(pro[u * 16 + v * 8..u * 16 + v * 8 + 8].as_ptr() as *const __m256i);
+                xin[v] = _mm256_blendv_epi8(xin[v], h, _mm256_cmpgt_epi32(lane_no[v], step));
+            }
+        }
+        let row = (u % ROWS) * width;
+        let prev = ((u + ROWS - 1) % ROWS) * width;
+        let prev2 = ((u + ROWS - 2) % ROWS) * width;
+        let base = _mm256_set1_epi32((u * width) as i32);
         for v in 0..V {
             let idx = _mm256_and_si256(_mm256_add_epi32(base, cv[v]), mask);
             let a = _mm256_i32gather_epi32::<4>(ring.as_ptr(), idx);
-            sam[v] = if has[v] {
+            let sam = if has[v] {
                 let a1 = _mm256_loadu_si256(ring[prev + v * 8..prev + v * 8 + 8].as_ptr() as *const __m256i);
                 let b1 = _mm256_loadu_si256(ring[prev2 + v * 8..prev2 + v * 8 + 8].as_ptr() as *const __m256i);
                 let s17 = _mm256_sub_epi32(_mm256_add_epi32(a1, a1), b1);
@@ -712,31 +725,17 @@ unsafe fn mono_chain8<const V: usize>(buf: &mut [i32], passes: &[DecorrPass]) {
             } else {
                 a
             };
-            aw[v] = apply_weight8(wv[v], sam[v]);
-        }
-        let x0 = _mm256_set1_epi32(*x);
-        let mut res = [z; V];
-        let p0 = prefix8(aw[0]);
-        res[0] = _mm256_sub_epi32(x0, p0);
-        if V == 2 {
-            let carry = _mm256_permutevar8x32_epi32(p0, seven);
-            res[1] = _mm256_sub_epi32(x0, _mm256_add_epi32(prefix8(aw[1]), carry));
-        }
-        // the lanes' inputs of this sample: x0, then each pass's output for the next pass
-        let in0 = _mm256_blend_epi32::<1>(_mm256_permutevar8x32_epi32(res[0], shift_in), x0);
-        _mm256_storeu_si256(ring[r % ROWS * width..r % ROWS * width + 8].as_mut_ptr() as *mut __m256i, in0);
-        if V == 2 {
-            let top = _mm256_permutevar8x32_epi32(res[0], seven);
-            let in1 = _mm256_blend_epi32::<1>(_mm256_permutevar8x32_epi32(res[1], shift_in), top);
-            let o = r % ROWS * width + 8;
-            _mm256_storeu_si256(ring[o..o + 8].as_mut_ptr() as *mut __m256i, in1);
-        }
-        *x = _mm256_cvtsi256_si32(_mm256_permutevar8x32_epi32(res[out_v], out_lane));
-        for v in 0..V {
-            let skip = _mm256_or_si256(_mm256_cmpeq_epi32(sam[v], z), _mm256_cmpeq_epi32(res[v], z));
-            let s = _mm256_srai_epi32::<31>(_mm256_xor_si256(sam[v], res[v]));
+            _mm256_storeu_si256(ring[row + v * 8..row + v * 8 + 8].as_mut_ptr() as *mut __m256i, xin[v]);
+            let r = _mm256_sub_epi32(xin[v], apply_weight8(wv[v], sam));
+            let skip = _mm256_or_si256(_mm256_cmpeq_epi32(sam, z), _mm256_cmpeq_epi32(r, z));
+            let skip = if prologue { _mm256_or_si256(skip, _mm256_cmpgt_epi32(lane_no[v], step)) } else { skip };
+            let s = _mm256_srai_epi32::<31>(_mm256_xor_si256(sam, r));
             let d = _mm256_sub_epi32(_mm256_xor_si256(dv[v], s), s);
             wv[v] = _mm256_add_epi32(wv[v], _mm256_andnot_si256(skip, d));
+            res[v] = r;
+        }
+        if u + 1 >= k {
+            buf[u + 1 - k] = _mm256_cvtsi256_si32(_mm256_permutevar8x32_epi32(res[out_v], out_lane));
         }
     }
 }

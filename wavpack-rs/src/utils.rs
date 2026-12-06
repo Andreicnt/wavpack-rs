@@ -210,7 +210,7 @@ pub fn bitset(n: u32) -> u32 {
     if n < 32 { 1u32 << n } else { 0 }
 }
 
-/// `bitmask[n]` as in entropy_utils.c (note bitmask[31] == 0x7fffffff).
+/// `bitmask[n]` as in entropy_utils.c (note `bitmask[31] == 0x7fffffff`).
 #[inline(always)]
 pub fn bitmask(n: u32) -> u32 {
     if n >= 31 { 0x7fff_ffff } else { (1u32 << n) - 1 }

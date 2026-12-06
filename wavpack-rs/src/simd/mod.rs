@@ -183,6 +183,10 @@ pub fn mono_chain(buf: &mut [i32], passes: &[DecorrPass]) -> bool {
     if level() == Level::Avx2 {
         return search_x86::mono_chain_avx2(buf, passes);
     }
+    #[cfg(target_arch = "aarch64")]
+    if level() == Level::Neon {
+        return search_neon::mono_chain(buf, passes);
+    }
     let _ = (buf, passes);
     false
 }

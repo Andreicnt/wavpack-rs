@@ -29,12 +29,12 @@ use std::arch::x86_64::*;
 struct VRegs {
     /// weight_A in lane 0, weight_B in lane 2
     w: __m128i,
-    /// samples_X[0] and samples_X[1] (terms 17, 18 and the negative terms)
+    /// `samples_X[0]` and `samples_X[1]` (terms 17, 18 and the negative terms)
     h0: __m128i,
     h1: __m128i,
 }
 
-/// samples_A[j] / samples_B[j] in lanes 0 / 2 (terms 1..=8).
+/// `samples_A[j]` / `samples_B[j]` in lanes 0 / 2 (terms 1..=8).
 type VRing = [__m128i; 8];
 
 /// Entry point (called only after SSE4.1 was detected). Returns false if nothing was done.

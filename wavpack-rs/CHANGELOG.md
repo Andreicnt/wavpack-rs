@@ -4,7 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.1.1] - unreleased
+## [0.1.2] - unreleased
+
+### Changed
+
+- The extra modes (`-x1` ..= `-x6`) encode much faster; every stream stays byte-identical
+  to libwavpack 5.8.1 (x86-64 assembly build, and the portable build with
+  `EncodeConfig::log2_portable`). The filter search keeps C's candidates, order and
+  comparisons, but:
+  - `recurse_*()` evaluates all candidate terms of a depth together, one SIMD lane per
+    candidate (and channel), with their residuals scored on the fly;
+  - candidate filters (`execute_*()`, `sort_*()`, `delta_*()`) run as chains: each pass is
+    seeded from the first 2048 samples of its input in turn, then all passes run fused over
+    the rest of the block (AVX2 / NEON: one lane per pass);
+  - `log2buffer()` is an SSE4.1 / AVX2 / NEON kernel (same limit semantics);
+  - backward passes run on the fast forward loops (over a reversed copy);
+  - the search buffers are kept in the encoder and reused (no allocations per block).
+- x86-64: AVX2 is detected at run time (`WAVPACK_RS_NO_AVX2=1` limits the kernels to
+  SSE4.1, for testing); AVX2 kernels are used for the filter search only.
+
+### Added
+
+- Tests: every `log2buffer()` kernel against the scalar function (random buffers and
+  limits, blocks of <= 4 significant bits, both log2 behaviours); the batched candidate
+  evaluation and the chained passes against the one-candidate C order (seeded state,
+  scores, residuals); the chain kernels against `crate::decorr`. `encode_extra_modes` now
+  requires byte identity (it allowed differences of up to 1 %).
+- wvbench: `WVBENCH_MODES` (e.g. `default,high,x1,x4,x6`) and `WVBENCH_CASES`.
+
+## [0.1.1] - 2026-12-05
 
 ### Added
 

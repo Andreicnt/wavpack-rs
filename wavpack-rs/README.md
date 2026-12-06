@@ -235,9 +235,20 @@ flight at once; the bit writer uses a 64-bit accumulator with branch-free word s
 
 * x86-64: SSE4.1 stereo kernels (encoder and decoder), selected at run time with
   `is_x86_feature_detected!`; `pmuldq` gives the exact 64-bit products the weight
-  arithmetic needs.
-* aarch64: NEON kernels mirroring the SSE4.1 ones (NEON is part of the aarch64 baseline).
+  arithmetic needs. The filter search of the extra modes has SSE4.1 and AVX2 kernels
+  (AVX2 detected at run time; `WAVPACK_RS_NO_AVX2=1` limits it to SSE4.1).
+* aarch64: NEON kernels mirroring the SSE4.1 / AVX2 ones (NEON is part of the aarch64
+  baseline).
 * Everything else, or `WAVPACK_RS_NO_SIMD=1` in the environment: the scalar code.
+
+The extra modes spend their time in the filter search, which tries many candidate
+filters on every block. The C code (and its assembly) runs one candidate pass at a time and
+waits for its weight-update chain at every sample. wavpack-rs evaluates the independent
+candidates of the recursive search together, one SIMD lane each, scoring their residuals
+on the fly; runs the passes of a candidate filter fused (one lane per pass) once each pass
+has been seeded from the start of its input; and uses SIMD kernels for `log2buffer()`. The
+candidates, the order in which their results are compared and all tie-breaking are C's, so
+the chosen filters and the bytes are the same.
 
 Every SIMD kernel has a scalar twin and must produce bit-identical results; unit tests
 compare them on random data and state, and the whole differential suite can be run with

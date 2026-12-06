@@ -33,7 +33,21 @@
 //!
 //! The fast forward loops (`mono_pass_fwd()`, `stereo_pass_fwd()`) reuse the per-term steps
 //! of `decorr.rs` with the pass state in locals; the arithmetic, and therefore every output,
-//! is that of the C loops.
+//! is that of the C loops. A backward pass is a forward pass over a reversed copy.
+//!
+//! # Speed
+//!
+//! The C loops wait for one weight-update chain at a time. Without changing what is
+//! computed, or the order in which results are compared:
+//!
+//! * `recurse_*()` evaluates all candidate terms of a depth together (`crate::search`: one
+//!   SIMD lane per candidate and channel, scored on the fly);
+//! * candidate filters (`execute_*()`, `sort_*()`, `delta_*()`) are chains of passes
+//!   ([`chain`]): each pass is seeded from the first 2048 samples of its input one at a
+//!   time, then all passes run fused over the rest of the block (stereo: the SSE4.1 / NEON
+//!   kernels of `crate::decorr`; mono on AVX2 / NEON: one SIMD lane per pass);
+//! * `log2buffer()` is a SIMD kernel (`crate::simd::log2buffer`);
+//! * the buffers are kept in the encoder context ([`Scratch`]) and reused.
 //!
 //! Byte-identity quirks kept from the C code: the unsigned division in the mono delta-0
 //! weight (see `decorr_mono_buffer()`), and `log2buffer()`'s limit check as in the x86-64
@@ -239,7 +253,7 @@ fn save_branches(info: &mut ExtraInfo, depth: usize, ks: &[usize], len: usize) {
     }
 }
 
-/// (&v[i], &mut v[j]) for i != j
+/// `(&v[i], &mut v[j])` for `i != j`
 fn pair(v: &mut [Vec<i32>], i: usize, j: usize) -> (&[i32], &mut [i32]) {
     assert!(i != j);
     if i < j {
