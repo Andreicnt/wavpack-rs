@@ -807,6 +807,7 @@ fn prepare(cfg: &EncodeConfig, total_samples: i64, out: &mut Vec<u8>) -> Result<
         dsd_multiplier,
         ave_block_samples: block_samples,
         log2_portable: cfg.log2_portable,
+        search: Default::default(),
     };
 
     // WavpackSetFileInformation() and WavpackAddWrapper() (header) come before

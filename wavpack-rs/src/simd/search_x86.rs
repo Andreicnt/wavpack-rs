@@ -24,7 +24,7 @@
 //! the result, so the kernels check after each chunk of values and stop early as the scalar
 //! code does.
 
-use crate::utils::{LOG2_TABLE, LOG2_TABLE_I32};
+use crate::utils::{DecorrPass, LOG2_TABLE, LOG2_TABLE_I32};
 use std::arch::x86_64::*;
 
 /// Values per early-exit check.
@@ -224,4 +224,519 @@ unsafe fn log2buffer_avx2_k(samples: &[i32], limit: i32) -> u32 {
         return u32::MAX;
     }
     sum.wrapping_add(fold(acc)).wrapping_add(t)
+}
+
+// ------------------------------------------------------------------------------------------
+// batched candidate passes (`crate::search`)
+// ------------------------------------------------------------------------------------------
+
+use crate::search::{Body, Lanes, KIND_17, KIND_18M, KIND_18S, MAX_LANES};
+
+/// AVX2 kernel of the batched search (8 lanes per register, all of a batch's registers per
+/// sample). Returns false if the CPU lacks AVX2.
+pub fn search_body_avx2(l: &mut Lanes, b: &mut Body) -> bool {
+    if !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    b.check(l);
+    let mono = b.stride == 1;
+    // SAFETY: AVX2 support was just checked. The kernel reads and writes memory only through
+    // bounds-checked slices of exactly the vector length (and the log2 table gathers of
+    // `log2_8`, with indices masked to the table size); `Body::check` guarantees the lane
+    // offsets the permutes rely on.
+    unsafe {
+        match (l.row() / 8, mono) {
+            (1, true) => body8::<1, true>(l, b),
+            (2, true) => body8::<2, true>(l, b),
+            (3, true) => body8::<3, true>(l, b),
+            (4, true) => body8::<4, true>(l, b),
+            (1, false) => body8::<1, false>(l, b),
+            (2, false) => body8::<2, false>(l, b),
+            (3, false) => body8::<3, false>(l, b),
+            (4, false) => body8::<4, false>(l, b),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// SSE4.1 kernel of the batched search (4 lanes per register). Returns false if the CPU
+/// lacks SSE4.1.
+pub fn search_body_sse41(l: &mut Lanes, b: &mut Body) -> bool {
+    if !is_x86_feature_detected!("sse4.1") {
+        return false;
+    }
+    b.check(l);
+    let mono = b.stride == 1;
+    // SAFETY: SSE4.1 support was just checked; the lane inputs are read with bounds-checked
+    // indexing, vector loads and stores through slices of exactly the vector length.
+    unsafe {
+        match (l.count.div_ceil(4), mono) {
+            (1, true) => body4::<1, true>(l, b),
+            (2, true) => body4::<2, true>(l, b),
+            (3, true) => body4::<3, true>(l, b),
+            (4, true) => body4::<4, true>(l, b),
+            (1, false) => body4::<1, false>(l, b),
+            (2, false) => body4::<2, false>(l, b),
+            (3, false) => body4::<3, false>(l, b),
+            (4, false) => body4::<4, false>(l, b),
+            (5, false) => body4::<5, false>(l, b),
+            (6, false) => body4::<6, false>(l, b),
+            (7, false) => body4::<7, false>(l, b),
+            (8, false) => body4::<8, false>(l, b),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// 8 lanes of an `[i32; MAX_LANES]` array, starting at lane `8 * g`.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn ld8(a: &[i32; MAX_LANES], g: usize) -> __m256i {
+    _mm256_loadu_si256(a[g * 8..g * 8 + 8].as_ptr() as *const __m256i)
+}
+
+/// # Safety
+/// The CPU must support AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn st8(a: &mut [i32; MAX_LANES], g: usize, v: __m256i) {
+    _mm256_storeu_si256(a[g * 8..g * 8 + 8].as_mut_ptr() as *mut __m256i, v)
+}
+
+/// `apply_weight(w, sam)` per 32-bit lane: exact 64-bit products of the even lanes and of the
+/// odd lanes (shifted down), `(p + 512) >> 10` taken from bits 10..41 of each.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_weight8(w: __m256i, sam: __m256i) -> __m256i {
+    let r = _mm256_set1_epi64x(512);
+    let even = _mm256_srli_epi64::<10>(_mm256_add_epi64(_mm256_mul_epi32(w, sam), r));
+    let odd = _mm256_mul_epi32(_mm256_srli_epi64::<32>(w), _mm256_srli_epi64::<32>(sam));
+    let odd = _mm256_slli_epi64::<22>(_mm256_add_epi64(odd, r));
+    _mm256_blend_epi32::<0b1010_1010>(even, odd)
+}
+
+/// Per-register constants of the AVX2 kernel.
+#[derive(Clone, Copy)]
+struct Group8 {
+    xoff: __m256i,
+    aoff: __m256i,
+    boff: __m256i,
+    delta: __m256i,
+    m17: __m256i,
+    m18m: __m256i,
+    m18s: __m256i,
+    clip: __m256i,
+    /// stereo: lanes whose `a` is in the window's older half / in the current pair
+    lo: __m256i,
+    cur: __m256i,
+    has_b: bool,
+    has_clip: bool,
+    has_lo: bool,
+    has_cur: bool,
+}
+
+/// # Safety
+/// The CPU must support AVX2; `Body::check` must hold (see `search_body_avx2`).
+#[target_feature(enable = "avx2")]
+unsafe fn body8<const G: usize, const MONO: bool>(l: &mut Lanes, b: &mut Body) {
+    let z = _mm256_setzero_si256();
+    let mut gs = [Group8 {
+        xoff: z,
+        aoff: z,
+        boff: z,
+        delta: z,
+        m17: z,
+        m18m: z,
+        m18s: z,
+        clip: z,
+        lo: z,
+        cur: z,
+        has_b: false,
+        has_clip: false,
+        has_lo: false,
+        has_cur: false,
+    }; G];
+    let (mut w, mut sum, mut lsum, mut over) = ([z; G], [z; G], [z; G], [z; G]);
+    let lsum0 = l.lsum.map(|v| v as i32);
+    for (g, c) in gs.iter_mut().enumerate() {
+        let kind = ld8(&l.kind, g);
+        c.xoff = ld8(&l.xoff, g);
+        // The lane inputs are picked with permutes from a window of the previous 8 samples
+        // (mono) or 8 pairs (stereo: two registers, offsets -16..-9 and -8..-1) and the
+        // current sample / pair; the permute index is the offset modulo 8.
+        let aoff = ld8(&l.aoff, g);
+        c.aoff = _mm256_and_si256(_mm256_add_epi32(aoff, _mm256_set1_epi32(16)), _mm256_set1_epi32(7));
+        c.boff = _mm256_and_si256(_mm256_add_epi32(ld8(&l.boff, g), _mm256_set1_epi32(16)), _mm256_set1_epi32(7));
+        c.lo = _mm256_cmpgt_epi32(_mm256_set1_epi32(-8), aoff);
+        c.cur = _mm256_cmpgt_epi32(aoff, _mm256_set1_epi32(-1));
+        c.has_lo = l.aoff[g * 8..g * 8 + 8].iter().any(|&o| o < -8);
+        c.has_cur = l.aoff[g * 8..g * 8 + 8].iter().any(|&o| o >= 0);
+        c.delta = ld8(&l.delta, g);
+        c.m17 = _mm256_cmpeq_epi32(kind, _mm256_set1_epi32(KIND_17));
+        c.m18m = _mm256_cmpeq_epi32(kind, _mm256_set1_epi32(KIND_18M));
+        c.m18s = _mm256_cmpeq_epi32(kind, _mm256_set1_epi32(KIND_18S));
+        c.clip = ld8(&l.clip, g);
+        c.has_b = l.kind[g * 8..g * 8 + 8].iter().any(|&k| k != 0);
+        c.has_clip = l.clip[g * 8..g * 8 + 8].iter().any(|&k| k != 0);
+        w[g] = ld8(&l.w, g);
+        sum[g] = ld8(&l.sum, g);
+        lsum[g] = ld8(&lsum0, g);
+        over[g] = ld8(&l.over, g);
+    }
+    let lim = _mm256_set1_epi32(b.limit);
+    let row = l.row();
+    let (do_sum, do_log) = (b.sum, b.log);
+    let seq = b.seq;
+    let stride = b.stride;
+    for i in b.from..b.to {
+        let base = i * stride;
+        // the window (mono: 8 samples back, the current one, the one 2 back; stereo: the
+        // pairs 8..5 and 4..1 back, the current pair in every lane pair)
+        let win = _mm256_loadu_si256(seq[base - 8..base].as_ptr() as *const __m256i);
+        let (win0, cur, xm, bm) = if MONO {
+            (z, z, _mm256_set1_epi32(seq[base]), _mm256_set1_epi32(seq[base - 2]))
+        } else {
+            let pair = (seq[base] as u32 as i64) | ((seq[base + 1] as u32 as i64) << 32);
+            (_mm256_loadu_si256(seq[base - 16..base - 8].as_ptr() as *const __m256i), _mm256_set1_epi64x(pair), z, z)
+        };
+        for g in 0..G {
+            let c = &gs[g];
+            let x = if MONO { xm } else { _mm256_permutevar8x32_epi32(cur, c.xoff) };
+            let mut a = _mm256_permutevar8x32_epi32(win, c.aoff);
+            if !MONO && c.has_lo {
+                a = _mm256_blendv_epi8(a, _mm256_permutevar8x32_epi32(win0, c.aoff), c.lo);
+            }
+            if !MONO && c.has_cur {
+                a = _mm256_blendv_epi8(a, _mm256_permutevar8x32_epi32(cur, c.aoff), c.cur);
+            }
+            let sam = if c.has_b {
+                let bb = if MONO { bm } else { _mm256_permutevar8x32_epi32(win, c.boff) };
+                let s17 = _mm256_sub_epi32(_mm256_add_epi32(a, a), bb);
+                let s18m = _mm256_srai_epi32::<1>(_mm256_sub_epi32(_mm256_add_epi32(a, _mm256_add_epi32(a, a)), bb));
+                let s18s = _mm256_add_epi32(a, _mm256_srai_epi32::<1>(_mm256_sub_epi32(a, bb)));
+                let s = _mm256_blendv_epi8(a, s17, c.m17);
+                let s = _mm256_blendv_epi8(s, s18m, c.m18m);
+                _mm256_blendv_epi8(s, s18s, c.m18s)
+            } else {
+                a
+            };
+            let r = _mm256_sub_epi32(x, apply_weight8(w[g], sam));
+            // update_weight() / update_weight_clip(), only where sam != 0 && r != 0
+            let skip = _mm256_or_si256(_mm256_cmpeq_epi32(sam, z), _mm256_cmpeq_epi32(r, z));
+            let s = _mm256_srai_epi32::<31>(_mm256_xor_si256(sam, r));
+            let d = _mm256_sub_epi32(_mm256_xor_si256(c.delta, s), s);
+            let wp = _mm256_add_epi32(w[g], _mm256_andnot_si256(skip, d));
+            w[g] = if c.has_clip {
+                let wc = _mm256_add_epi32(_mm256_xor_si256(w[g], s), _mm256_sub_epi32(c.delta, s));
+                let wc = _mm256_min_epi32(wc, _mm256_set1_epi32(1024));
+                let wc = _mm256_sub_epi32(_mm256_xor_si256(wc, s), s);
+                let wc = _mm256_blendv_epi8(wc, w[g], skip);
+                _mm256_blendv_epi8(wp, wc, c.clip)
+            } else {
+                wp
+            };
+            if do_sum {
+                sum[g] = _mm256_add_epi32(sum[g], w[g]);
+            }
+            if do_log {
+                let v = log2_8(r);
+                lsum[g] = _mm256_add_epi32(lsum[g], v);
+                over[g] = _mm256_or_si256(over[g], over_8(v, r, lim));
+            }
+            if let Some(st) = b.store.as_deref_mut() {
+                let o = i * row + g * 8;
+                _mm256_storeu_si256(st[o..o + 8].as_mut_ptr() as *mut __m256i, r);
+            }
+        }
+    }
+    let mut ls = [0i32; MAX_LANES];
+    for g in 0..G {
+        st8(&mut l.w, g, w[g]);
+        st8(&mut l.sum, g, sum[g]);
+        st8(&mut ls, g, lsum[g]);
+        st8(&mut l.over, g, over[g]);
+    }
+    for (d, s) in l.lsum.iter_mut().zip(ls).take(G * 8) {
+        *d = s as u32;
+    }
+}
+
+/// `apply_weight(w, sam)` per 32-bit lane (SSE4.1; see [`apply_weight8`]).
+///
+/// # Safety
+/// The CPU must support SSE4.1.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn apply_weight4(w: __m128i, sam: __m128i) -> __m128i {
+    let r = _mm_set1_epi64x(512);
+    let even = _mm_srli_epi64::<10>(_mm_add_epi64(_mm_mul_epi32(w, sam), r));
+    let odd = _mm_mul_epi32(_mm_srli_epi64::<32>(w), _mm_srli_epi64::<32>(sam));
+    let odd = _mm_slli_epi64::<22>(_mm_add_epi64(odd, r));
+    _mm_blend_epi16::<0b1100_1100>(even, odd)
+}
+
+/// 4 lanes of an `[i32; MAX_LANES]` array, starting at lane `4 * g`.
+///
+/// # Safety
+/// The CPU must support SSE4.1.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn ld4(a: &[i32; MAX_LANES], g: usize) -> __m128i {
+    _mm_loadu_si128(a[g * 4..g * 4 + 4].as_ptr() as *const __m128i)
+}
+
+/// # Safety
+/// The CPU must support SSE4.1.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn st4(a: &mut [i32; MAX_LANES], g: usize, v: __m128i) {
+    _mm_storeu_si128(a[g * 4..g * 4 + 4].as_mut_ptr() as *mut __m128i, v)
+}
+
+/// # Safety
+/// The CPU must support SSE4.1; `Body::check` must hold (see `search_body_sse41`).
+#[target_feature(enable = "sse4.1")]
+unsafe fn body4<const G: usize, const MONO: bool>(l: &mut Lanes, b: &mut Body) {
+    let z = _mm_setzero_si128();
+    let (mut w, mut sum, mut lsum, mut over) = ([z; G], [z; G], [z; G], [z; G]);
+    let (mut delta, mut m17, mut m18m, mut m18s, mut clip) = ([z; G], [z; G], [z; G], [z; G], [z; G]);
+    let mut has_b = [false; G];
+    let mut has_clip = [false; G];
+    let (mut xo, mut ao, mut bo) = ([[0isize; 4]; G], [[0isize; 4]; G], [[0isize; 4]; G]);
+    let lsum0 = l.lsum.map(|v| v as i32);
+    for g in 0..G {
+        let kind = ld4(&l.kind, g);
+        delta[g] = ld4(&l.delta, g);
+        m17[g] = _mm_cmpeq_epi32(kind, _mm_set1_epi32(KIND_17));
+        m18m[g] = _mm_cmpeq_epi32(kind, _mm_set1_epi32(KIND_18M));
+        m18s[g] = _mm_cmpeq_epi32(kind, _mm_set1_epi32(KIND_18S));
+        clip[g] = ld4(&l.clip, g);
+        has_b[g] = l.kind[g * 4..g * 4 + 4].iter().any(|&k| k != 0);
+        has_clip[g] = l.clip[g * 4..g * 4 + 4].iter().any(|&k| k != 0);
+        for j in 0..4 {
+            xo[g][j] = l.xoff[g * 4 + j] as isize;
+            ao[g][j] = l.aoff[g * 4 + j] as isize;
+            bo[g][j] = l.boff[g * 4 + j] as isize;
+        }
+        w[g] = ld4(&l.w, g);
+        sum[g] = ld4(&l.sum, g);
+        lsum[g] = ld4(&lsum0, g);
+        over[g] = ld4(&l.over, g);
+    }
+    let lim = _mm_set1_epi32(b.limit);
+    let row = l.row();
+    let (do_sum, do_log) = (b.sum, b.log);
+    let seq = b.seq;
+    let stride = b.stride;
+    for i in b.from..b.to {
+        let base = (i * stride) as isize;
+        let at = |o: isize| seq[(base + o) as usize];
+        let (xm, bm) = if MONO { (_mm_set1_epi32(at(0)), _mm_set1_epi32(at(-2))) } else { (z, z) };
+        for g in 0..G {
+            let gat = |o: &[isize; 4]| _mm_set_epi32(at(o[3]), at(o[2]), at(o[1]), at(o[0]));
+            let x = if MONO { xm } else { gat(&xo[g]) };
+            let a = gat(&ao[g]);
+            let sam = if has_b[g] {
+                let bb = if MONO { bm } else { gat(&bo[g]) };
+                let s17 = _mm_sub_epi32(_mm_add_epi32(a, a), bb);
+                let s18m = _mm_srai_epi32::<1>(_mm_sub_epi32(_mm_add_epi32(a, _mm_add_epi32(a, a)), bb));
+                let s18s = _mm_add_epi32(a, _mm_srai_epi32::<1>(_mm_sub_epi32(a, bb)));
+                let s = _mm_blendv_epi8(a, s17, m17[g]);
+                let s = _mm_blendv_epi8(s, s18m, m18m[g]);
+                _mm_blendv_epi8(s, s18s, m18s[g])
+            } else {
+                a
+            };
+            let r = _mm_sub_epi32(x, apply_weight4(w[g], sam));
+            let skip = _mm_or_si128(_mm_cmpeq_epi32(sam, z), _mm_cmpeq_epi32(r, z));
+            let s = _mm_srai_epi32::<31>(_mm_xor_si128(sam, r));
+            let d = _mm_sub_epi32(_mm_xor_si128(delta[g], s), s);
+            let wp = _mm_add_epi32(w[g], _mm_andnot_si128(skip, d));
+            w[g] = if has_clip[g] {
+                let wc = _mm_add_epi32(_mm_xor_si128(w[g], s), _mm_sub_epi32(delta[g], s));
+                let wc = _mm_min_epi32(wc, _mm_set1_epi32(1024));
+                let wc = _mm_sub_epi32(_mm_xor_si128(wc, s), s);
+                let wc = _mm_blendv_epi8(wc, w[g], skip);
+                _mm_blendv_epi8(wp, wc, clip[g])
+            } else {
+                wp
+            };
+            if do_sum {
+                sum[g] = _mm_add_epi32(sum[g], w[g]);
+            }
+            if do_log {
+                let v = log2_4(r);
+                lsum[g] = _mm_add_epi32(lsum[g], v);
+                over[g] = _mm_or_si128(over[g], over_4(v, r, lim));
+            }
+            if let Some(st) = b.store.as_deref_mut() {
+                let o = i * row + g * 4;
+                _mm_storeu_si128(st[o..o + 4].as_mut_ptr() as *mut __m128i, r);
+            }
+        }
+    }
+    let mut ls = [0i32; MAX_LANES];
+    for g in 0..G {
+        st4(&mut l.w, g, w[g]);
+        st4(&mut l.sum, g, sum[g]);
+        st4(&mut ls, g, lsum[g]);
+        st4(&mut l.over, g, over[g]);
+    }
+    for (d, s) in l.lsum.iter_mut().zip(ls).take(G * 4) {
+        *d = s as u32;
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// a chain of mono passes, one pass per lane (`extra::chain`)
+// ------------------------------------------------------------------------------------------
+
+/// Runs the mono passes `passes` (at most 16; terms 1..=8, 17, 18; history in the C ring
+/// layout of a pass that starts here) over `buf` in place, one after the other, like
+/// `crate::decorr::decorr_mono_buffer` (only the output; the passes' final state is not
+/// kept). Returns false (doing nothing) if the CPU lacks AVX2 or the passes do not fit.
+///
+/// Every pass is one lane. Within a sample, pass `j`'s input is pass `j - 1`'s output,
+/// `x_j = x_0 - (aw_0 + ... + aw_{j-1})`, where `aw_i = apply_weight(w_i, sam_i)` does not
+/// depend on the current sample (`sam_i` is an earlier input of pass `i`); so all outputs of
+/// a sample are `x_0` minus a prefix sum of the lanes' predictions. Each sample's lane inputs
+/// go to a 16-row ring, from which the next samples' `sam` are gathered.
+pub fn mono_chain_avx2(buf: &mut [i32], passes: &[DecorrPass]) -> bool {
+    if passes.is_empty() || passes.len() > 16 || !passes.iter().all(|p| matches!(p.term, 1..=8 | 17 | 18)) {
+        return false;
+    }
+    if !is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    // SAFETY: AVX2 support was just checked. The kernel's gathers read a local 16-row ring
+    // with indices masked to its size; `buf` is accessed by bounds-checked indexing.
+    unsafe {
+        if passes.len() <= 8 {
+            mono_chain8::<1>(buf, passes)
+        } else {
+            mono_chain8::<2>(buf, passes)
+        }
+    }
+    true
+}
+
+/// Inclusive prefix sum of the 8 lanes (wrapping).
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn prefix8(x: __m256i) -> __m256i {
+    let x = _mm256_add_epi32(x, _mm256_slli_si256::<4>(x));
+    let x = _mm256_add_epi32(x, _mm256_slli_si256::<8>(x));
+    // carry the low half's total (lane 3) into the high half
+    let t = _mm256_shuffle_epi32::<0xff>(_mm256_permute2x128_si256::<0x08>(x, x));
+    _mm256_add_epi32(x, t)
+}
+
+/// # Safety
+/// The CPU must support AVX2; `passes` as checked by `mono_chain_avx2` (`8 * V` lanes).
+#[target_feature(enable = "avx2")]
+unsafe fn mono_chain8<const V: usize>(buf: &mut [i32], passes: &[DecorrPass]) {
+    const ROWS: usize = 16;
+    let width = 8 * V;
+    let mut ring = [0i32; ROWS * 16];
+    let (mut w, mut delta, mut tau, mut kind) = ([0i32; 16], [0i32; 16], [1i32; 16], [0i32; 16]);
+    for (j, p) in passes.iter().enumerate() {
+        w[j] = p.weight_a;
+        delta[j] = p.delta;
+        let row = |q: i32| (q + ROWS as i32) as usize * width;
+        match p.term {
+            17 | 18 => {
+                kind[j] = p.term;
+                ring[row(-1) + j] = p.samples_a[0];
+                ring[row(-2) + j] = p.samples_a[1];
+            }
+            t => {
+                tau[j] = t;
+                for q in -t..0 {
+                    ring[row(q) + j] = p.samples_a[(q + t) as usize];
+                }
+            }
+        }
+    }
+    let z = _mm256_setzero_si256();
+    let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let shift_in = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
+    let mask = _mm256_set1_epi32((ROWS * width - 1) as i32);
+    let mut wv = [z; V];
+    let mut dv = [z; V];
+    let mut cv = [z; V];
+    let mut m17 = [z; V];
+    let mut m18 = [z; V];
+    let mut has = [false; V];
+    for v in 0..V {
+        let ld = |a: &[i32; 16]| _mm256_loadu_si256(a[v * 8..v * 8 + 8].as_ptr() as *const __m256i);
+        wv[v] = ld(&w);
+        dv[v] = ld(&delta);
+        // ring index of `sam`: ((r - tau) mod ROWS) * width + lane = (r * width + c) & mask
+        let t = ld(&tau);
+        cv[v] = _mm256_add_epi32(_mm256_mullo_epi32(t, _mm256_set1_epi32(-(width as i32))), _mm256_add_epi32(lanes, _mm256_set1_epi32((v * 8) as i32)));
+        let k = ld(&kind);
+        m17[v] = _mm256_cmpeq_epi32(k, _mm256_set1_epi32(17));
+        m18[v] = _mm256_cmpeq_epi32(k, _mm256_set1_epi32(18));
+        has[v] = kind[v * 8..v * 8 + 8].iter().any(|&k| k != 0);
+    }
+    let last = passes.len() - 1;
+    let out_v = last / 8;
+    let out_lane = _mm256_set1_epi32((last % 8) as i32);
+    let seven = _mm256_set1_epi32(7);
+    for (r, x) in buf.iter_mut().enumerate() {
+        let base = _mm256_set1_epi32((r * width) as i32);
+        let prev = ((r + ROWS - 1) % ROWS) * width;
+        let prev2 = ((r + ROWS - 2) % ROWS) * width;
+        let mut aw = [z; V];
+        let mut sam = [z; V];
+        for v in 0..V {
+            let idx = _mm256_and_si256(_mm256_add_epi32(base, cv[v]), mask);
+            let a = _mm256_i32gather_epi32::<4>(ring.as_ptr(), idx);
+            sam[v] = if has[v] {
+                let a1 = _mm256_loadu_si256(ring[prev + v * 8..prev + v * 8 + 8].as_ptr() as *const __m256i);
+                let b1 = _mm256_loadu_si256(ring[prev2 + v * 8..prev2 + v * 8 + 8].as_ptr() as *const __m256i);
+                let s17 = _mm256_sub_epi32(_mm256_add_epi32(a1, a1), b1);
+                let s18 = _mm256_srai_epi32::<1>(_mm256_sub_epi32(_mm256_add_epi32(a1, _mm256_add_epi32(a1, a1)), b1));
+                _mm256_blendv_epi8(_mm256_blendv_epi8(a, s17, m17[v]), s18, m18[v])
+            } else {
+                a
+            };
+            aw[v] = apply_weight8(wv[v], sam[v]);
+        }
+        let x0 = _mm256_set1_epi32(*x);
+        let mut res = [z; V];
+        let p0 = prefix8(aw[0]);
+        res[0] = _mm256_sub_epi32(x0, p0);
+        if V == 2 {
+            let carry = _mm256_permutevar8x32_epi32(p0, seven);
+            res[1] = _mm256_sub_epi32(x0, _mm256_add_epi32(prefix8(aw[1]), carry));
+        }
+        // the lanes' inputs of this sample: x0, then each pass's output for the next pass
+        let in0 = _mm256_blend_epi32::<1>(_mm256_permutevar8x32_epi32(res[0], shift_in), x0);
+        _mm256_storeu_si256(ring[r % ROWS * width..r % ROWS * width + 8].as_mut_ptr() as *mut __m256i, in0);
+        if V == 2 {
+            let top = _mm256_permutevar8x32_epi32(res[0], seven);
+            let in1 = _mm256_blend_epi32::<1>(_mm256_permutevar8x32_epi32(res[1], shift_in), top);
+            let o = r % ROWS * width + 8;
+            _mm256_storeu_si256(ring[o..o + 8].as_mut_ptr() as *mut __m256i, in1);
+        }
+        *x = _mm256_cvtsi256_si32(_mm256_permutevar8x32_epi32(res[out_v], out_lane));
+        for v in 0..V {
+            let skip = _mm256_or_si256(_mm256_cmpeq_epi32(sam[v], z), _mm256_cmpeq_epi32(res[v], z));
+            let s = _mm256_srai_epi32::<31>(_mm256_xor_si256(sam[v], res[v]));
+            let d = _mm256_sub_epi32(_mm256_xor_si256(dv[v], s), s);
+            wv[v] = _mm256_add_epi32(wv[v], _mm256_andnot_si256(skip, d));
+        }
+    }
 }

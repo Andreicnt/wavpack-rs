@@ -118,3 +118,169 @@ unsafe fn log2buffer_k(samples: &[i32], limit: i32) -> u32 {
     }
     sum
 }
+
+// ------------------------------------------------------------------------------------------
+// batched candidate passes (`crate::search`)
+// ------------------------------------------------------------------------------------------
+
+use crate::search::{Body, Lanes, KIND_17, KIND_18M, KIND_18S, MAX_LANES};
+
+/// NEON kernel of the batched search (4 lanes per register, all of a batch's registers per
+/// sample; the SSE4.1 kernel of `search_x86.rs` in NEON).
+pub fn search_body(l: &mut Lanes, b: &mut Body) -> bool {
+    b.check(l);
+    let mono = b.stride == 1;
+    // SAFETY: NEON is a mandatory part of the aarch64 target (enabled in its baseline
+    // features), which is the only requirement of the target_feature functions. The lane
+    // inputs are read with bounds-checked indexing (`Body::check` holds), vector loads and
+    // stores go through slices of exactly the vector length.
+    unsafe {
+        match (l.count.div_ceil(4), mono) {
+            (1, true) => body4::<1, true>(l, b),
+            (2, true) => body4::<2, true>(l, b),
+            (3, true) => body4::<3, true>(l, b),
+            (4, true) => body4::<4, true>(l, b),
+            (1, false) => body4::<1, false>(l, b),
+            (2, false) => body4::<2, false>(l, b),
+            (3, false) => body4::<3, false>(l, b),
+            (4, false) => body4::<4, false>(l, b),
+            (5, false) => body4::<5, false>(l, b),
+            (6, false) => body4::<6, false>(l, b),
+            (7, false) => body4::<7, false>(l, b),
+            (8, false) => body4::<8, false>(l, b),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// 4 lanes of an `[i32; MAX_LANES]` array, starting at lane `4 * g`.
+///
+/// # Safety
+/// NEON (aarch64 baseline).
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn ld4(a: &[i32; MAX_LANES], g: usize) -> int32x4_t {
+    vld1q_s32(a[g * 4..g * 4 + 4].as_ptr())
+}
+
+/// # Safety
+/// NEON (aarch64 baseline).
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn st4(a: &mut [i32; MAX_LANES], g: usize, v: int32x4_t) {
+    vst1q_s32(a[g * 4..g * 4 + 4].as_mut_ptr(), v)
+}
+
+/// `apply_weight(w, sam)` per lane: exact 64-bit products, `vrshrn` = `(p + 512) >> 10`
+/// truncated to 32 bits.
+///
+/// # Safety
+/// NEON (aarch64 baseline).
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn apply_weight4(w: int32x4_t, sam: int32x4_t) -> int32x4_t {
+    let lo = vrshrn_n_s64::<10>(vmull_s32(vget_low_s32(w), vget_low_s32(sam)));
+    let hi = vrshrn_n_s64::<10>(vmull_high_s32(w, sam));
+    vcombine_s32(lo, hi)
+}
+
+/// # Safety
+/// NEON (aarch64 baseline); `Body::check` must hold (see `search_body`).
+#[target_feature(enable = "neon")]
+unsafe fn body4<const G: usize, const MONO: bool>(l: &mut Lanes, b: &mut Body) {
+    let z = vdupq_n_s32(0);
+    let zu = vdupq_n_u32(0);
+    let tab = log2_table();
+    let (mut w, mut sum, mut lsum, mut over) = ([z; G], [z; G], [z; G], [zu; G]);
+    let (mut delta, mut m17, mut m18m, mut m18s, mut clip) = ([z; G], [zu; G], [zu; G], [zu; G], [zu; G]);
+    let mut has_b = [false; G];
+    let mut has_clip = [false; G];
+    let (mut xo, mut ao, mut bo) = ([[0isize; 4]; G], [[0isize; 4]; G], [[0isize; 4]; G]);
+    let lsum0 = l.lsum.map(|v| v as i32);
+    for g in 0..G {
+        let kind = ld4(&l.kind, g);
+        delta[g] = ld4(&l.delta, g);
+        m17[g] = vceqq_s32(kind, vdupq_n_s32(KIND_17));
+        m18m[g] = vceqq_s32(kind, vdupq_n_s32(KIND_18M));
+        m18s[g] = vceqq_s32(kind, vdupq_n_s32(KIND_18S));
+        clip[g] = vreinterpretq_u32_s32(ld4(&l.clip, g));
+        has_b[g] = l.kind[g * 4..g * 4 + 4].iter().any(|&k| k != 0);
+        has_clip[g] = l.clip[g * 4..g * 4 + 4].iter().any(|&k| k != 0);
+        for j in 0..4 {
+            xo[g][j] = l.xoff[g * 4 + j] as isize;
+            ao[g][j] = l.aoff[g * 4 + j] as isize;
+            bo[g][j] = l.boff[g * 4 + j] as isize;
+        }
+        w[g] = ld4(&l.w, g);
+        sum[g] = ld4(&l.sum, g);
+        lsum[g] = ld4(&lsum0, g);
+        over[g] = vreinterpretq_u32_s32(ld4(&l.over, g));
+    }
+    let lim = vdupq_n_s32(b.limit);
+    let row = l.row();
+    let (do_sum, do_log) = (b.sum, b.log);
+    let seq = b.seq;
+    let stride = b.stride;
+    for i in b.from..b.to {
+        let base = (i * stride) as isize;
+        let at = |o: isize| seq[(base + o) as usize];
+        let (xm, bm) = if MONO { (vdupq_n_s32(at(0)), vdupq_n_s32(at(-2))) } else { (z, z) };
+        for g in 0..G {
+            let gat = |o: &[isize; 4]| {
+                let v = [at(o[0]), at(o[1]), at(o[2]), at(o[3])];
+                vld1q_s32(v.as_ptr())
+            };
+            let x = if MONO { xm } else { gat(&xo[g]) };
+            let a = gat(&ao[g]);
+            let sam = if has_b[g] {
+                let bb = if MONO { bm } else { gat(&bo[g]) };
+                let s17 = vsubq_s32(vaddq_s32(a, a), bb);
+                let s18m = vshrq_n_s32::<1>(vsubq_s32(vaddq_s32(a, vaddq_s32(a, a)), bb));
+                let s18s = vaddq_s32(a, vshrq_n_s32::<1>(vsubq_s32(a, bb)));
+                let s = vbslq_s32(m17[g], s17, a);
+                let s = vbslq_s32(m18m[g], s18m, s);
+                vbslq_s32(m18s[g], s18s, s)
+            } else {
+                a
+            };
+            let r = vsubq_s32(x, apply_weight4(w[g], sam));
+            // update_weight() / update_weight_clip(), only where sam != 0 && r != 0
+            let skip = vorrq_u32(vceqq_s32(sam, z), vceqq_s32(r, z));
+            let s = vshrq_n_s32::<31>(veorq_s32(sam, r));
+            let d = vsubq_s32(veorq_s32(delta[g], s), s);
+            let wp = vaddq_s32(w[g], vbicq_s32(d, vreinterpretq_s32_u32(skip)));
+            w[g] = if has_clip[g] {
+                let wc = vaddq_s32(veorq_s32(w[g], s), vsubq_s32(delta[g], s));
+                let wc = vminq_s32(wc, vdupq_n_s32(1024));
+                let wc = vsubq_s32(veorq_s32(wc, s), s);
+                let wc = vbslq_s32(skip, w[g], wc);
+                vbslq_s32(clip[g], wc, wp)
+            } else {
+                wp
+            };
+            if do_sum {
+                sum[g] = vaddq_s32(sum[g], w[g]);
+            }
+            if do_log {
+                let v = log2_4(r, &tab);
+                lsum[g] = vaddq_s32(lsum[g], v);
+                over[g] = vorrq_u32(over[g], over_4(v, r, lim));
+            }
+            if let Some(st) = b.store.as_deref_mut() {
+                let o = i * row + g * 4;
+                vst1q_s32(st[o..o + 4].as_mut_ptr(), r);
+            }
+        }
+    }
+    let mut ls = [0i32; MAX_LANES];
+    for g in 0..G {
+        st4(&mut l.w, g, w[g]);
+        st4(&mut l.sum, g, sum[g]);
+        st4(&mut ls, g, lsum[g]);
+        st4(&mut l.over, g, vreinterpretq_s32_u32(over[g]));
+    }
+    for (d, s) in l.lsum.iter_mut().zip(ls).take(G * 4) {
+        *d = s as u32;
+    }
+}

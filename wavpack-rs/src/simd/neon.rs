@@ -37,7 +37,7 @@ fn valid(passes: &[DecorrPass]) -> bool {
 
 /// Encoder entry point. Returns false if nothing was done.
 pub fn stereo_decorr(buffer: &mut [i32], passes: &mut [DecorrPass], joint: bool) -> bool {
-    if !valid(passes) {
+    if !valid(passes) || passes.len() > crate::utils::MAX_NTERMS {
         return false; // not a valid term list; let the scalar code handle it verbatim
     }
     let delta = passes.first().map_or(0, |p| p.delta);
@@ -360,10 +360,13 @@ kernels!(
 /// The CPU must support NEON (always true on aarch64).
 #[target_feature(enable = "neon")]
 unsafe fn stereo_generic(buf: &mut [i32], passes: &mut [DecorrPass], joint: bool) {
-    let mut st: Vec<(i32, int32x2_t, VRegs, VRing)> = Vec::with_capacity(passes.len());
-    for d in passes.iter() {
+    // (at most MAX_NTERMS passes: checked by the entry point)
+    let z = vdup_n_s32(0);
+    let mut all = [(0i32, z, VRegs { w: z, h0: z, h1: z }, [z; 8]); crate::utils::MAX_NTERMS];
+    let st = &mut all[..passes.len()];
+    for (s, d) in st.iter_mut().zip(passes.iter()) {
         let (r, h) = load(d);
-        st.push((d.term, vdup_n_s32(d.delta), r, h));
+        *s = (d.term, vdup_n_s32(d.delta), r, h);
     }
     for (i, p) in buf.chunks_exact_mut(2).enumerate() {
         let mut x = load_pair(p, joint);

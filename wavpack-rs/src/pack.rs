@@ -122,6 +122,8 @@ pub struct PackCtx {
     /// `EncodeConfig::log2_portable`: the filter search's `log2buffer()` limit behaves like
     /// libwavpack's portable C code instead of its x86-64 assembly (see `extra::log_limit`).
     pub log2_portable: bool,
+    /// The buffers of the filter search (`extra.rs`), reused from block to block.
+    pub search: crate::extra::Scratch,
 }
 
 /// A block under construction: 32-byte header (filled in last by `write_header()`)

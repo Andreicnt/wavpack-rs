@@ -155,6 +155,38 @@ pub fn log2buffer(samples: &[i32], limit: i32) -> u32 {
     crate::utils::log2buffer(samples, limit)
 }
 
+/// One kernel run of the batched filter search (`crate::search`): returns false (doing
+/// nothing) when no SIMD kernel applies; the caller then runs `search::body_scalar`.
+#[inline]
+pub fn search_body(lanes: &mut crate::search::Lanes, body: &mut crate::search::Body) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    match level() {
+        Level::Avx2 => return search_x86::search_body_avx2(lanes, body),
+        Level::Sse41 => return search_x86::search_body_sse41(lanes, body),
+        _ => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level() == Level::Neon {
+        return search_neon::search_body(lanes, body);
+    }
+    let _ = (lanes, body);
+    false
+}
+
+/// The mono passes `passes` (in the C ring layout of a pass starting at `buf[0]`) over `buf`
+/// in place, one after the other, as `crate::decorr::decorr_mono_buffer` computes them (the
+/// passes' final state is not kept). Returns false (doing nothing) when no SIMD kernel
+/// applies.
+#[inline]
+pub fn mono_chain(buf: &mut [i32], passes: &[DecorrPass]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if level() == Level::Avx2 {
+        return search_x86::mono_chain_avx2(buf, passes);
+    }
+    let _ = (buf, passes);
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

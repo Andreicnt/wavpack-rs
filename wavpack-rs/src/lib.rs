@@ -229,6 +229,7 @@ mod dsd;
 mod encoder;
 mod extra;
 mod pack;
+mod search;
 mod par;
 #[allow(unsafe_code)]
 mod simd;

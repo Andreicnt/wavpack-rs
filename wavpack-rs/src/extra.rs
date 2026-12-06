@@ -42,6 +42,7 @@
 
 use crate::decorr::{mono_step, stereo_step, store, Regs, Ring};
 use crate::pack::{PackCtx, PackStream};
+use crate::search::{Batch, Cand, CandResult, MIN_BATCH};
 use crate::simd::log2buffer;
 use crate::utils::*;
 use crate::words::{nosend_word, scan_word};
@@ -87,6 +88,57 @@ const EXTRA_SORT_LAST: u32 = 32768;
 /// `xmode - 4` in high / very high mode.
 static XTABLE: [u32; 4] = [91, 123, 187, 251];
 
+/// The buffers of the filter search, kept by the encoder from block to block
+/// (`PackCtx::search`), so that the search allocates nothing once they have grown to the
+/// block size.
+#[derive(Default)]
+pub struct Scratch {
+    temp: [Vec<i32>; 2],
+    best: Vec<i32>,
+    source: Vec<i32>,
+    js: Vec<i32>,
+    an: AnalyzeBufs,
+}
+
+/// The buffers of `analyze_*()` (moved into its [`ExtraInfo`] and back).
+#[derive(Default)]
+struct AnalyzeBufs {
+    sampleptrs: Vec<Vec<i32>>,
+    batch: Batch,
+    spare: Vec<Vec<Vec<i32>>>,
+    tmp: Vec<i32>,
+}
+
+impl ExtraInfo {
+    /// The search state for `nterms` passes on blocks of `len` values, with the buffers of
+    /// `bufs` (`sampleptrs`: `nterms + 2` buffers of exactly `len` values).
+    fn new(bufs: &mut AnalyzeBufs, dps: [DecorrPass; MAX_NTERMS], nterms: usize, log_limit: i32, len: usize) -> Self {
+        let mut sampleptrs = std::mem::take(&mut bufs.sampleptrs);
+        sampleptrs.resize_with(nterms + 2, Vec::new);
+        for v in sampleptrs.iter_mut() {
+            v.resize(len, 0);
+        }
+        ExtraInfo {
+            sampleptrs,
+            dps,
+            nterms,
+            log_limit,
+            best_bits: 0,
+            batch: std::mem::take(&mut bufs.batch),
+            spare: std::mem::take(&mut bufs.spare),
+            tmp: std::mem::take(&mut bufs.tmp),
+        }
+    }
+
+    /// Give the buffers back.
+    fn release(self, bufs: &mut AnalyzeBufs) {
+        bufs.sampleptrs = self.sampleptrs;
+        bufs.batch = self.batch;
+        bufs.spare = self.spare;
+        bufs.tmp = self.tmp;
+    }
+}
+
 /// Search state of `analyze_*()` (struct extra_info): one residual buffer per depth
 /// (`sampleptrs[0]` = input, `[nterms + 1]` = best so far), the trial passes and the best
 /// cost.
@@ -96,6 +148,95 @@ struct ExtraInfo {
     nterms: usize,
     log_limit: i32,
     best_bits: u32,
+    /// the batched candidate evaluation of `recurse_*()` (`crate::search`)
+    batch: Batch,
+    /// residuals of the second and further branches of a depth (`spare[depth][b - 1]`)
+    spare: Vec<Vec<Vec<i32>>>,
+    /// scratch of [`buffer_chain`]
+    tmp: Vec<i32>,
+}
+
+/// decorr_*_buffer() for the stages `from..to` of `info.dps` in turn, stage `i` from
+/// `sampleptrs[i]` to `sampleptrs[i + 1]`, as the C code does in delta_*() and sort_*();
+/// with [`chain`] (unless a stage has delta 0, whose seeding needs its whole input), which
+/// leaves only the result, `sampleptrs[to]`, and not the buffers in between: after these
+/// trials only the result is read (and, in sort_*(), `sampleptrs[from + 1]` if the trial
+/// wins, which the caller recomputes). Returns whether the buffers in between were filled.
+fn buffer_chain(info: &mut ExtraInfo, from: usize, to: usize, n: usize, stereo: bool) -> bool {
+    let len = if stereo { n * 2 } else { n };
+    if info.dps[from..to].iter().any(|d| d.delta == 0) {
+        for i in from..to {
+            let (s, o) = pair(&mut info.sampleptrs, i, i + 1);
+            if stereo {
+                decorr_stereo_buffer(&mut info.dps, s, o, n, i);
+            } else {
+                decorr_mono_buffer(s, o, n, &mut info.dps, i);
+            }
+        }
+        return true;
+    }
+    if to == from {
+        return true;
+    }
+    copy_vec(&mut info.sampleptrs, to, from, len);
+    let mut tmp = std::mem::take(&mut info.tmp);
+    tmp.resize(len, 0);
+    chain(&mut info.sampleptrs[to][..len], &mut tmp, n, stereo, &mut info.dps[from..to], Seed::Buffer(from));
+    info.tmp = tmp;
+    to == from + 1
+}
+
+/// The branches `recurse_*()` will descend into, in order (its branch loop's choices, which
+/// depend only on the term scores): (term, score).
+fn branch_picks(term_bits: &[u32; 22], input_bits: u32, mut branches: i32, descend: bool) -> ([(i32, u32); 8], usize) {
+    let mut tb = *term_bits;
+    let mut picks = [(0, 0); 8];
+    let mut n = 0;
+    while descend && branches > 0 {
+        branches -= 1;
+        let mut local_best_bits = input_bits;
+        let mut best_term = 0i32;
+        for (i, &b) in tb.iter().enumerate() {
+            if b != 0 && b < local_best_bits {
+                local_best_bits = b;
+                best_term = i as i32 - 3;
+            }
+        }
+        if best_term == 0 {
+            break;
+        }
+        tb[(best_term + 3) as usize] = 0;
+        picks[n] = (best_term, local_best_bits);
+        n += 1;
+    }
+    (picks, n)
+}
+
+/// Put branch `b`'s residuals into `sampleptrs[depth + 1]`: the first branch's straight from
+/// the batch, the others' (extracted before the first descent, which reuses the batch) from
+/// `spare`.
+fn take_branch(info: &mut ExtraInfo, depth: usize, b: usize, k: usize, len: usize) {
+    if b == 0 {
+        info.batch.residuals(k, &mut info.sampleptrs[depth + 1][..len]);
+    } else {
+        std::mem::swap(&mut info.sampleptrs[depth + 1], &mut info.spare[depth][b - 1]);
+    }
+}
+
+/// Extract the residuals of branches 1.. of a depth into `spare` (before any descent).
+fn save_branches(info: &mut ExtraInfo, depth: usize, ks: &[usize], len: usize) {
+    if info.spare.len() <= depth {
+        info.spare.resize_with(depth + 1, Vec::new);
+    }
+    while info.spare[depth].len() < ks.len() {
+        info.spare[depth].push(Vec::new());
+    }
+    let full = info.sampleptrs[0].len();
+    for (j, &k) in ks.iter().enumerate() {
+        let buf = &mut info.spare[depth][j];
+        buf.resize(full, 0);
+        info.batch.residuals(k, &mut buf[..len]);
+    }
 }
 
 /// (&v[i], &mut v[j]) for i != j
@@ -137,6 +278,114 @@ fn log2overhead_stereo(first_term: i32, num_terms: usize) -> u32 {
 }
 
 // =========================================================================================
+// chains of passes
+// =========================================================================================
+
+/// Frames over which the stages of a chain run one at a time ([`chain`]): every stage's
+/// backward seeding pass reads its input over (at most) these first 2048 frames.
+const SEED_LEN: usize = 2048;
+
+/// How [`chain`] seeds each stage from its input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seed {
+    /// as execute_mono() / execute_stereo(): a backward pass with the stage's own delta, the
+    /// whole state saved
+    Execute,
+    /// as decorr_mono_buffer() / decorr_stereo_buffer() at list position `tindex` (no
+    /// delta 0): a backward pass with the larger delta, weights and history saved
+    Buffer(usize),
+}
+
+/// A chain of passes over a block: `stages[j]` (term, delta) is seeded from its input as
+/// `seed` says (the seeded state is left in `stages[j]`), then run forwards over the whole
+/// block, its output being the next stage's input; `buf` holds the input (`n` samples or
+/// pairs) and receives the last stage's output. Exactly what the C code computes running one
+/// full pass after the other, but only the first `SEED_LEN` frames (which the next stage's
+/// seeding reads) are run one stage at a time; the rest runs all stages fused, sample by
+/// sample (`crate::decorr`, SIMD for stereo), which keeps every stage's weight chain in
+/// flight at once. (A forward pass is the same computation whether it runs to the end in one
+/// call or stops after `SEED_LEN` frames with its state rotated to the C ring layout and
+/// continues there.) `tmp` is scratch of the same size.
+fn chain(buf: &mut [i32], tmp: &mut [i32], n: usize, stereo: bool, stages: &mut [DecorrPass], seed: Seed) {
+    let s = if stereo { 2 } else { 1 };
+    let len = n.min(SEED_LEN);
+    let mut run = [DecorrPass::default(); MAX_NTERMS];
+    for (j, st) in stages.iter_mut().enumerate() {
+        let mut dp;
+        match seed {
+            Seed::Execute => {
+                dp = DecorrPass { term: st.term, delta: st.delta, ..Default::default() };
+                if stereo {
+                    decorr_stereo_pass_reverse(buf, tmp, n, &mut dp);
+                } else {
+                    decorr_mono_pass_reverse(buf, tmp, n, &mut dp);
+                }
+                if j != 0 {
+                    dp.samples_a = [0; 8];
+                    dp.samples_b = [0; 8];
+                } else if stereo {
+                    reverse_decorr(&mut dp);
+                } else {
+                    reverse_mono_decorr(&mut dp);
+                }
+                *st = dp;
+            }
+            Seed::Buffer(tbase) => {
+                let delta = st.delta;
+                debug_assert!(delta != 0);
+                let pre_delta = if delta == 7 {
+                    7
+                } else if delta < 2 {
+                    3
+                } else {
+                    delta + 1
+                };
+                dp = DecorrPass { term: st.term, delta: pre_delta, ..Default::default() };
+                if stereo {
+                    decorr_stereo_pass_reverse(buf, tmp, n, &mut dp);
+                } else {
+                    decorr_mono_pass_reverse(buf, tmp, n, &mut dp);
+                }
+                dp.delta = delta;
+                if tbase + j == 0 {
+                    if stereo {
+                        reverse_decorr(&mut dp);
+                    } else {
+                        reverse_mono_decorr(&mut dp);
+                    }
+                } else {
+                    dp.samples_a = [0; 8];
+                    dp.samples_b = [0; 8];
+                }
+                st.samples_a = dp.samples_a;
+                st.weight_a = dp.weight_a;
+                if stereo {
+                    st.samples_b = dp.samples_b;
+                    st.weight_b = dp.weight_b;
+                }
+            }
+        }
+        if stereo {
+            decorr_stereo_pass(&buf[..len * 2], &mut tmp[..len * 2], len, &mut dp, 1);
+        } else {
+            decorr_mono_pass(&buf[..len], &mut tmp[..len], len, &mut dp, 1);
+        }
+        buf[..len * s].copy_from_slice(&tmp[..len * s]);
+        run[j] = dp;
+    }
+    let k = stages.len();
+    if n > len && k > 0 {
+        if stereo {
+            crate::decorr::decorr_stereo_buffer(&mut buf[len * 2..n * 2], &mut run[..k], false);
+        } else {
+            if !crate::simd::mono_chain(&mut buf[len..n], &run[..k]) {
+                crate::decorr::decorr_mono_buffer(&mut buf[len..n], &mut run[..k], n - len);
+            }
+        }
+    }
+}
+
+// =========================================================================================
 // mono (extra1.c)
 // =========================================================================================
 
@@ -144,18 +393,17 @@ fn log2overhead_stereo(first_term: i32, num_terms: usize) -> u32 {
 /// backwards, also accumulating the weight sum (`sum_a`). The starting weight and history
 /// are quantised first, as they will be when stored.
 fn decorr_mono_pass(input: &[i32], out: &mut [i32], num_samples: usize, dpp: &mut DecorrPass, dir: i32) {
-    let mut m = 0usize;
-    dpp.sum_a = 0;
-    dpp.weight_a = restore_weight(store_weight(dpp.weight_a));
-    for s in dpp.samples_a.iter_mut() {
-        *s = wp_exp2s(wp_log2s(*s));
+    if dir > 0 && mono_fwd_term(dpp.term) {
+        out[..num_samples].copy_from_slice(&input[..num_samples]);
+        decorr_mono_pass_inplace(&mut out[..num_samples], dpp);
+        return;
     }
+    let mut m = 0usize;
+    mono_pass_start(dpp);
 
     let idx = |n: usize| if dir < 0 { num_samples - 1 - n } else { n };
 
-    if dir > 0 && mono_pass_fwd(&input[..num_samples], &mut out[..num_samples], dpp) {
-        m = num_samples & 7; // where the per-sample ring index would have ended
-    } else if dpp.term > MAX_TERM {
+    if dpp.term > MAX_TERM {
         for n in 0..num_samples {
             let i = idx(n);
             let sam_a = if dpp.term & 1 != 0 {
@@ -186,6 +434,21 @@ fn decorr_mono_pass(input: &[i32], out: &mut [i32], num_samples: usize, dpp: &mu
         }
     }
 
+    mono_pass_end(dpp, m);
+}
+
+/// The start of decorr_mono_pass(): weight sum reset, weight and history quantised.
+fn mono_pass_start(dpp: &mut DecorrPass) {
+    dpp.sum_a = 0;
+    dpp.weight_a = restore_weight(store_weight(dpp.weight_a));
+    for s in dpp.samples_a.iter_mut() {
+        *s = wp_exp2s(wp_log2s(*s));
+    }
+}
+
+/// The end of decorr_mono_pass(): the ring of terms 1..=8 rotated so that the next sample
+/// would start at index 0 (`m`: where the ring index ended).
+fn mono_pass_end(dpp: &mut DecorrPass, mut m: usize) {
     if m != 0 && dpp.term > 0 && dpp.term <= MAX_TERM {
         let t = dpp.samples_a;
         for k in 0..8 {
@@ -195,39 +458,65 @@ fn decorr_mono_pass(input: &[i32], out: &mut [i32], num_samples: usize, dpp: &mu
     }
 }
 
-/// The forward loop of decorr_mono_pass() with the term as a constant and the pass state in
-/// locals (exactly the same arithmetic, so the same outputs, sum and final state). Returns
-/// false, doing nothing, for terms it does not cover.
-fn mono_pass_fwd(input: &[i32], out: &mut [i32], dpp: &mut DecorrPass) -> bool {
-    fn run<const T: i32>(input: &[i32], out: &mut [i32], dpp: &mut DecorrPass) {
+/// Terms the fast forward loop ([`mono_pass_fwd`]) covers.
+fn mono_fwd_term(term: i32) -> bool {
+    matches!(term, 1..=8 | 17 | 18)
+}
+
+/// decorr_mono_pass() forwards over `buf`, in place (input = `buf`, output replaces it),
+/// for the terms of [`mono_fwd_term`].
+fn decorr_mono_pass_inplace(buf: &mut [i32], dpp: &mut DecorrPass) {
+    mono_pass_start(dpp);
+    mono_pass_fwd(buf, dpp);
+    mono_pass_end(dpp, buf.len() & 7); // where the per-sample ring index would have ended
+}
+
+/// The forward loop of decorr_mono_pass() in place, with the term as a constant and the pass
+/// state in locals (exactly the same arithmetic, so the same outputs, sum and final state),
+/// for the terms of [`mono_fwd_term`] (others: nothing done).
+fn mono_pass_fwd(buf: &mut [i32], dpp: &mut DecorrPass) {
+    fn run<const T: i32>(buf: &mut [i32], dpp: &mut DecorrPass) {
         let (mut r, mut h) = (Regs::load(dpp), dpp.samples_a);
         let delta = r.delta;
         let mut sum = dpp.sum_a;
-        for (i, (o, &x)) in out.iter_mut().zip(input).enumerate() {
-            *o = mono_step::<T>(&mut r, &mut h, i, x, delta);
+        for (i, x) in buf.iter_mut().enumerate() {
+            *x = mono_step::<T>(&mut r, &mut h, i, *x, delta);
             sum = sum.wrapping_add(r.wa);
         }
         store(T, &r, &Ring { a: h, b: dpp.samples_b }, dpp);
         dpp.sum_a = sum;
     }
     match dpp.term {
-        17 => run::<17>(input, out, dpp),
-        18 => run::<18>(input, out, dpp),
-        1 => run::<1>(input, out, dpp),
-        2 => run::<2>(input, out, dpp),
-        3 => run::<3>(input, out, dpp),
-        4 => run::<4>(input, out, dpp),
-        5 => run::<5>(input, out, dpp),
-        6 => run::<6>(input, out, dpp),
-        7 => run::<7>(input, out, dpp),
-        8 => run::<8>(input, out, dpp),
-        _ => return false,
+        17 => run::<17>(buf, dpp),
+        18 => run::<18>(buf, dpp),
+        1 => run::<1>(buf, dpp),
+        2 => run::<2>(buf, dpp),
+        3 => run::<3>(buf, dpp),
+        4 => run::<4>(buf, dpp),
+        5 => run::<5>(buf, dpp),
+        6 => run::<6>(buf, dpp),
+        7 => run::<7>(buf, dpp),
+        8 => run::<8>(buf, dpp),
+        _ => {}
     }
-    true
 }
 
-/// Port of extra1.c: decorr_mono_pass() with `dir = -1` (seeds weights and history).
+/// Port of extra1.c: decorr_mono_pass() with `dir = -1` (seeds weights and history). A pass
+/// backwards over the input is a pass forwards over its reversed copy (same values in the
+/// same order, same state), which runs on the fast forward loop; the copy goes to `out`,
+/// which the C pass fills with residuals nobody reads.
 fn decorr_mono_pass_reverse(input: &[i32], out: &mut [i32], num_samples: usize, dpp: &mut DecorrPass) {
+    if mono_fwd_term(dpp.term) && num_samples > 0 {
+        let len = num_samples.min(2048);
+        let reps = if num_samples < 2048 { 2048usize.div_ceil(num_samples) } else { 1 };
+        for _ in 0..reps {
+            for (o, &x) in out[..len].iter_mut().zip(input[..len].iter().rev()) {
+                *o = x;
+            }
+            decorr_mono_pass_inplace(&mut out[..len], dpp);
+        }
+        return;
+    }
     if num_samples < 2048 {
         let mut passes = 2048usize.div_ceil(num_samples);
         while passes > 0 {
@@ -241,7 +530,7 @@ fn decorr_mono_pass_reverse(input: &[i32], out: &mut [i32], num_samples: usize, 
 
 /// Port of extra1.c: reverse_mono_decorr(): convert the history left by a backward pass
 /// into forward order, as the forward pass from the block start expects it.
-fn reverse_mono_decorr(dpp: &mut DecorrPass) {
+pub(crate) fn reverse_mono_decorr(dpp: &mut DecorrPass) {
     if dpp.term > MAX_TERM {
         let calc = |a: &[i32; 8], t: i32| {
             if t & 1 != 0 {
@@ -310,7 +599,8 @@ fn decorr_mono_buffer(samples: &[i32], outsamples: &mut [i32], num_samples: usiz
     decorr_mono_pass(samples, outsamples, num_samples, &mut dp, 1);
 }
 
-/// Port of extra1.c: recurse_mono().
+/// Port of extra1.c: recurse_mono(). The candidate terms of a depth are evaluated together
+/// (`crate::search`) and then taken in C's order, with C's comparisons.
 fn recurse_mono(ps: &mut PackStream, ctx: &PackCtx, info: &mut ExtraInfo, depth: usize, delta: i32, input_bits: u32) {
     let n = ps.block_samples as usize;
     let mut branches = ((ps.extra_flags & EXTRA_BRANCHES) >> 6) as i32 - depth as i32;
@@ -320,6 +610,8 @@ fn recurse_mono(ps: &mut PackStream, ctx: &PackCtx, info: &mut ExtraInfo, depth:
         branches = 1;
     }
 
+    let mut cands = [Cand { term: 0, delta }; 18];
+    let mut nc = 0;
     for term in 1..=18i32 {
         if term == 17 && branches == 1 && depth + 1 < info.nterms {
             continue;
@@ -330,13 +622,29 @@ fn recurse_mono(ps: &mut PackStream, ctx: &PackCtx, info: &mut ExtraInfo, depth:
         if ctx.config_flags & CONFIG_FAST_FLAG != 0 && term > 4 && term < 17 {
             continue;
         }
-        info.dps[depth].term = term;
+        cands[nc] = Cand { term, delta };
+        nc += 1;
+    }
+    let cands = &cands[..nc];
+    let batched = n >= MIN_BATCH;
+    let mut res = [CandResult::default(); 18];
+    if batched {
+        info.batch.run(&info.sampleptrs[depth][..n], n, false, cands, depth, info.log_limit, &mut res);
+    }
+
+    let mut improved = None;
+    for (k, c) in cands.iter().enumerate() {
+        info.dps[depth].term = c.term;
         info.dps[depth].delta = delta;
-        {
+        let mut bits = if batched {
+            info.dps[depth].weight_a = res[k].weight_a;
+            info.dps[depth].samples_a = res[k].samples_a;
+            res[k].bits
+        } else {
             let (s, o) = pair(&mut info.sampleptrs, depth, depth + 1);
             decorr_mono_buffer(s, o, n, &mut info.dps, depth);
-        }
-        let mut bits = log2buffer(&info.sampleptrs[depth + 1][..n], info.log_limit);
+            log2buffer(&info.sampleptrs[depth + 1][..n], info.log_limit)
+        };
         if bits != u32::MAX && ps.flags & HYBRID_FLAG == 0 {
             bits = bits.wrapping_add(log2overhead_mono(info.dps[0].term, depth + 1));
         }
@@ -344,28 +652,38 @@ fn recurse_mono(ps: &mut PackStream, ctx: &PackCtx, info: &mut ExtraInfo, depth:
             info.best_bits = bits;
             ps.decorr_passes = [DecorrPass::default(); MAX_NTERMS];
             ps.decorr_passes[..depth + 1].copy_from_slice(&info.dps[..depth + 1]);
-            copy_vec(&mut info.sampleptrs, info.nterms + 1, depth + 1, n);
-        }
-        term_bits[(term + 3) as usize] = bits;
-    }
-
-    while depth + 1 < info.nterms && branches > 0 {
-        branches -= 1;
-        let mut local_best_bits = input_bits;
-        let mut best_term = 0i32;
-        for (i, &tb) in term_bits.iter().enumerate() {
-            if tb != 0 && tb < local_best_bits {
-                local_best_bits = tb;
-                best_term = i as i32 - 3;
+            if batched {
+                improved = Some(k); // (only the last copy would survive)
+            } else {
+                copy_vec(&mut info.sampleptrs, info.nterms + 1, depth + 1, n);
             }
         }
-        if best_term == 0 {
-            break;
+        term_bits[(c.term + 3) as usize] = bits;
+    }
+    if let Some(k) = improved {
+        let nt = info.nterms;
+        info.batch.residuals(k, &mut info.sampleptrs[nt + 1][..n]);
+    }
+
+    // the branch loop of the C code; its choices are fixed by `term_bits` already
+    let (picks, npicks) = branch_picks(&term_bits, input_bits, branches, depth + 1 < info.nterms);
+    let kof = |t: i32| cands.iter().position(|c| c.term == t).unwrap_or(0);
+    if batched && npicks > 1 {
+        let mut ks = [0usize; 8];
+        for (j, p) in picks[1..npicks].iter().enumerate() {
+            ks[j] = kof(p.0);
         }
-        term_bits[(best_term + 3) as usize] = 0;
+        save_branches(info, depth, &ks[..npicks - 1], n);
+    }
+    for (b, &(best_term, local_best_bits)) in picks[..npicks].iter().enumerate() {
         info.dps[depth].term = best_term;
         info.dps[depth].delta = delta;
-        {
+        if batched {
+            let k = kof(best_term);
+            info.dps[depth].weight_a = res[k].weight_a;
+            info.dps[depth].samples_a = res[k].samples_a;
+            take_branch(info, depth, b, k, n);
+        } else {
             let (s, o) = pair(&mut info.sampleptrs, depth, depth + 1);
             decorr_mono_buffer(s, o, n, &mut info.dps, depth);
         }
@@ -391,10 +709,9 @@ fn delta_mono(ps: &mut PackStream, info: &mut ExtraInfo) {
         while i < info.nterms && ps.decorr_passes[i].term != 0 {
             info.dps[i].term = ps.decorr_passes[i].term;
             info.dps[i].delta = d;
-            let (s, o) = pair(&mut info.sampleptrs, i, i + 1);
-            decorr_mono_buffer(s, o, n, &mut info.dps, i);
             i += 1;
         }
+        buffer_chain(info, 0, i, n, false);
         let mut bits = log2buffer(&info.sampleptrs[i][..n], info.log_limit);
         if bits != u32::MAX && ps.flags & HYBRID_FLAG == 0 {
             bits = bits.wrapping_add(log2overhead_mono(ps.decorr_passes[0].term, i));
@@ -417,10 +734,9 @@ fn delta_mono(ps: &mut PackStream, info: &mut ExtraInfo) {
         while i < info.nterms && ps.decorr_passes[i].term != 0 {
             info.dps[i].term = ps.decorr_passes[i].term;
             info.dps[i].delta = d;
-            let (s, o) = pair(&mut info.sampleptrs, i, i + 1);
-            decorr_mono_buffer(s, o, n, &mut info.dps, i);
             i += 1;
         }
+        buffer_chain(info, 0, i, n, false);
         let mut bits = log2buffer(&info.sampleptrs[i][..n], info.log_limit);
         if bits != u32::MAX && ps.flags & HYBRID_FLAG == 0 {
             bits = bits.wrapping_add(log2overhead_mono(ps.decorr_passes[0].term, i));
@@ -459,10 +775,9 @@ fn sort_mono(ps: &mut PackStream, info: &mut ExtraInfo) {
             info.dps[ri + 1] = ps.decorr_passes[ri];
             let mut i = ri;
             while i < info.nterms && ps.decorr_passes[i].term != 0 {
-                let (s, o) = pair(&mut info.sampleptrs, i, i + 1);
-                decorr_mono_buffer(s, o, n, &mut info.dps, i);
                 i += 1;
             }
+            let filled = buffer_chain(info, ri, i, n, false);
             let mut bits = log2buffer(&info.sampleptrs[i][..n], info.log_limit);
             if bits != u32::MAX && ps.flags & HYBRID_FLAG == 0 {
                 bits = bits.wrapping_add(log2overhead_mono(ps.decorr_passes[0].term, i));
@@ -473,6 +788,11 @@ fn sort_mono(ps: &mut PackStream, info: &mut ExtraInfo) {
                 ps.decorr_passes = [DecorrPass::default(); MAX_NTERMS];
                 ps.decorr_passes[..i].copy_from_slice(&info.dps[..i]);
                 copy_vec(&mut info.sampleptrs, info.nterms + 1, i, n);
+                if !filled {
+                    // the next position starts from this stage's output (recomputed exactly)
+                    let (s, o) = pair(&mut info.sampleptrs, ri, ri + 1);
+                    decorr_mono_buffer(s, o, n, &mut info.dps, ri);
+                }
             } else {
                 info.dps[ri] = ps.decorr_passes[ri];
                 info.dps[ri + 1] = ps.decorr_passes[ri + 1];
@@ -485,7 +805,7 @@ fn sort_mono(ps: &mut PackStream, info: &mut ExtraInfo) {
 }
 
 /// Port of extra1.c: analyze_mono().
-fn analyze_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &[i32], best_buffer: &mut [i32]) {
+fn analyze_mono(ps: &mut PackStream, ctx: &PackCtx, bufs: &mut AnalyzeBufs, samples: &[i32], best_buffer: &mut [i32]) {
     let n = ps.block_samples as usize;
     let log_limit = log_limit(ps, ctx);
 
@@ -496,13 +816,7 @@ fn analyze_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &[i32], best_buffer
     };
 
     let nterms = ps.num_terms;
-    let mut info = ExtraInfo {
-        sampleptrs: (0..nterms + 2).map(|_| vec![0i32; n]).collect(),
-        dps: ps.decorr_passes,
-        nterms,
-        log_limit,
-        best_bits: 0,
-    };
+    let mut info = ExtraInfo::new(bufs, ps.decorr_passes, nterms, log_limit, n);
     info.sampleptrs[0].copy_from_slice(&samples[..n]);
 
     let mut i = 0;
@@ -546,6 +860,7 @@ fn analyze_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &[i32], best_buffer
         i += 1;
     }
     ps.num_terms = i;
+    info.release(bufs);
 }
 
 /// Port of extra1.c: mono_add_noise().
@@ -595,7 +910,14 @@ fn mono_add_noise(ps: &mut PackStream, lptr: &mut [i32], rptr: &[i32]) {
 
 /// Port of extra1.c: execute_mono(). `no_history`: the stream has no usable filter state
 /// (first block, or reset); `do_samples`: replace `samples` with the winner's residuals.
-pub fn execute_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], mut no_history: bool, do_samples: bool) {
+pub fn execute_mono(ps: &mut PackStream, ctx: &mut PackCtx, samples: &mut [i32], no_history: bool, do_samples: bool) {
+    let mut sc = std::mem::take(&mut ctx.search);
+    execute_mono_in(ps, ctx, &mut sc, samples, no_history, do_samples);
+    ctx.search = sc;
+}
+
+/// [`execute_mono`] with the scratch buffers taken out of the context.
+fn execute_mono_in(ps: &mut PackStream, ctx: &PackCtx, sc: &mut Scratch, samples: &mut [i32], mut no_history: bool, do_samples: bool) {
     let num_samples = ps.block_samples as usize;
 
     if samples[..num_samples].iter().all(|&s| s == 0) {
@@ -609,8 +931,11 @@ pub fn execute_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], mut
 
     // (assigned at the start of every trial below, before any use)
     let mut save_decorr_passes: [DecorrPass; MAX_NTERMS];
-    let mut temp_buffer = [vec![0i32; num_samples], vec![0i32; num_samples]];
-    let mut best_buffer = vec![0i32; num_samples];
+    let Scratch { temp: temp_buffer, best: best_buffer, source, an, .. } = sc;
+    for t in temp_buffer.iter_mut() {
+        t.resize(num_samples, 0);
+    }
+    best_buffer.resize(num_samples, 0);
     let mut noisy_buffer: Option<Vec<i32>> = None;
     let mut best_size = u32::MAX;
 
@@ -637,10 +962,8 @@ pub fn execute_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], mut
         ps.mask_decorr = 0;
     }
 
-    let source: Vec<i32> = match &noisy_buffer {
-        Some(nb) => nb.clone(),
-        None => samples[..num_samples].to_vec(),
-    };
+    source.clear();
+    source.extend_from_slice(noisy_buffer.as_deref().unwrap_or(&samples[..num_samples]));
 
     let mut pi = 0;
     while pi < ps.num_passes {
@@ -661,27 +984,16 @@ pub fn execute_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], mut
         let mut j;
 
         loop {
-            temp_buffer[0].copy_from_slice(&source);
+            temp_buffer[0].copy_from_slice(source);
             save_decorr_passes = [DecorrPass::default(); MAX_NTERMS];
-            j = 0;
-            while j < nterms {
-                let mut tdp = DecorrPass { delta: wpds.delta, term: wpds.terms[j] as i32, ..Default::default() };
-                if tdp.term < 0 {
-                    tdp.term = 1;
-                }
-                let (a, b) = temp_buffer.split_at_mut(1);
-                let (src, dst): (&[i32], &mut [i32]) = if j & 1 == 0 { (&a[0], &mut b[0]) } else { (&b[0], &mut a[0]) };
-                decorr_mono_pass_reverse(src, dst, num_samples, &mut tdp);
-                if j != 0 {
-                    tdp.samples_a = [0; 8];
-                } else {
-                    reverse_mono_decorr(&mut tdp);
-                }
-                save_decorr_passes[j] = tdp;
-                decorr_mono_pass(src, dst, num_samples, &mut tdp, 1);
-                j += 1;
+            for (j, sp) in save_decorr_passes[..nterms].iter_mut().enumerate() {
+                sp.delta = wpds.delta;
+                sp.term = (wpds.terms[j] as i32).max(1); // (negative terms: 1)
             }
-            size = log2buffer(&temp_buffer[j & 1], log_limit);
+            let (a, b) = temp_buffer.split_at_mut(1);
+            chain(&mut a[0], &mut b[0], num_samples, false, &mut save_decorr_passes[..nterms], Seed::Execute);
+            j = 0;
+            size = log2buffer(&temp_buffer[j], log_limit);
             if size == u32::MAX && nterms != 0 {
                 nterms >>= 1;
             } else {
@@ -694,7 +1006,7 @@ pub fn execute_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], mut
         }
 
         if size < best_size {
-            best_buffer.copy_from_slice(&temp_buffer[j & 1]);
+            best_buffer.copy_from_slice(&temp_buffer[j]);
             ps.decorr_passes = save_decorr_passes;
             ps.num_terms = nterms;
             ps.best_decorr = c;
@@ -709,16 +1021,15 @@ pub fn execute_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], mut
     }
 
     if ctx.xmode > 3 {
-        let src = noisy_buffer.as_deref().unwrap_or(&samples[..num_samples]).to_vec();
-        analyze_mono(ps, ctx, &src, &mut best_buffer);
+        analyze_mono(ps, ctx, an, source, best_buffer);
     }
 
     if do_samples {
-        samples[..num_samples].copy_from_slice(&best_buffer);
+        samples[..num_samples].copy_from_slice(best_buffer);
     }
 
     if no_history || ctx.xmode > 3 {
-        scan_word(&mut ps.w, ps.flags, ps.bits, &best_buffer, num_samples, -1);
+        scan_word(&mut ps.w, ps.flags, ps.bits, best_buffer, num_samples, -1);
     }
 }
 
@@ -728,21 +1039,15 @@ pub fn execute_mono(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], mut
 
 /// Port of extra2.c: decorr_stereo_pass() (forwards or backwards, with weight sums).
 fn decorr_stereo_pass(input: &[i32], out: &mut [i32], num_samples: usize, dpp: &mut DecorrPass, dir: i32) {
-    let mut m = 0usize;
-    dpp.sum_a = 0;
-    dpp.sum_b = 0;
-    dpp.weight_a = restore_weight(store_weight(dpp.weight_a));
-    dpp.weight_b = restore_weight(store_weight(dpp.weight_b));
-    for i in 0..8 {
-        dpp.samples_a[i] = wp_exp2s(wp_log2s(dpp.samples_a[i]));
-        dpp.samples_b[i] = wp_exp2s(wp_log2s(dpp.samples_b[i]));
-    }
-
-    let idx = |n: usize| if dir < 0 { (num_samples - 1 - n) * 2 } else { n * 2 };
-
-    if dir > 0 && stereo_pass_fwd(&input[..num_samples * 2], &mut out[..num_samples * 2], dpp) {
+    if dir > 0 && stereo_fwd_term(dpp.term) {
+        out[..num_samples * 2].copy_from_slice(&input[..num_samples * 2]);
+        decorr_stereo_pass_inplace(&mut out[..num_samples * 2], dpp);
         return;
     }
+    let mut m = 0usize;
+    stereo_pass_start(dpp);
+
+    let idx = |n: usize| if dir < 0 { (num_samples - 1 - n) * 2 } else { n * 2 };
 
     match dpp.term {
         2 => {
@@ -892,17 +1197,42 @@ fn decorr_stereo_pass(input: &[i32], out: &mut [i32], num_samples: usize, dpp: &
     }
 }
 
-/// The forward loop of decorr_stereo_pass() with the term as a constant and the pass state
-/// in locals (exactly the same arithmetic, so the same outputs, sums and final state,
-/// including term 2's shift-register layout and the ring rotation of the other terms 1..8).
-/// Returns false, doing nothing, for terms it does not cover.
-fn stereo_pass_fwd(input: &[i32], out: &mut [i32], dpp: &mut DecorrPass) -> bool {
-    fn run<const T: i32>(input: &[i32], out: &mut [i32], dpp: &mut DecorrPass) {
+/// The start of decorr_stereo_pass(): weight sums reset, weights and history quantised.
+fn stereo_pass_start(dpp: &mut DecorrPass) {
+    dpp.sum_a = 0;
+    dpp.sum_b = 0;
+    dpp.weight_a = restore_weight(store_weight(dpp.weight_a));
+    dpp.weight_b = restore_weight(store_weight(dpp.weight_b));
+    for i in 0..8 {
+        dpp.samples_a[i] = wp_exp2s(wp_log2s(dpp.samples_a[i]));
+        dpp.samples_b[i] = wp_exp2s(wp_log2s(dpp.samples_b[i]));
+    }
+}
+
+/// Terms the fast forward loop ([`stereo_pass_fwd`]) covers.
+fn stereo_fwd_term(term: i32) -> bool {
+    matches!(term, -3..=-1 | 1..=8 | 17 | 18)
+}
+
+/// decorr_stereo_pass() forwards over `buf` (pairs), in place, for the terms of
+/// [`stereo_fwd_term`].
+fn decorr_stereo_pass_inplace(buf: &mut [i32], dpp: &mut DecorrPass) {
+    stereo_pass_start(dpp);
+    stereo_pass_fwd(buf, dpp);
+}
+
+/// The forward loop of decorr_stereo_pass() in place, with the term as a constant and the
+/// pass state in locals (exactly the same arithmetic, so the same outputs, sums and final
+/// state, including term 2's shift-register layout and the ring rotation of the other terms
+/// 1..8), for the terms of [`stereo_fwd_term`] (others: nothing done).
+fn stereo_pass_fwd(buf: &mut [i32], dpp: &mut DecorrPass) {
+    fn run<const T: i32>(buf: &mut [i32], dpp: &mut DecorrPass) {
         let (mut r, mut h) = (Regs::load(dpp), Ring::load(dpp));
         let delta = r.delta;
         let (mut sum_a, mut sum_b) = (dpp.sum_a, dpp.sum_b);
-        for (i, (o, x)) in out.chunks_exact_mut(2).zip(input.chunks_exact(2)).enumerate() {
-            let (mut a, mut b) = (x[0], x[1]);
+        let frames = buf.len() / 2;
+        for (i, o) in buf.chunks_exact_mut(2).enumerate() {
+            let (mut a, mut b) = (o[0], o[1]);
             if T == 2 {
                 // extra2.c keeps term 2's history as a two-sample shift register
                 let sam = r.a0;
@@ -930,7 +1260,7 @@ fn stereo_pass_fwd(input: &[i32], out: &mut [i32], dpp: &mut DecorrPass) -> bool
             dpp.samples_b[0] = r.b0;
             dpp.samples_b[1] = r.b1;
         }
-        let mut m = (input.len() / 2) & 7;
+        let mut m = frames & 7;
         if (1..=MAX_TERM).contains(&T) && T != 2 && m != 0 {
             let (ta, tb) = (dpp.samples_a, dpp.samples_b);
             for k in 0..8 {
@@ -943,26 +1273,37 @@ fn stereo_pass_fwd(input: &[i32], out: &mut [i32], dpp: &mut DecorrPass) -> bool
         dpp.sum_b = sum_b;
     }
     match dpp.term {
-        17 => run::<17>(input, out, dpp),
-        18 => run::<18>(input, out, dpp),
-        -1 => run::<-1>(input, out, dpp),
-        -2 => run::<-2>(input, out, dpp),
-        -3 => run::<-3>(input, out, dpp),
-        1 => run::<1>(input, out, dpp),
-        2 => run::<2>(input, out, dpp),
-        3 => run::<3>(input, out, dpp),
-        4 => run::<4>(input, out, dpp),
-        5 => run::<5>(input, out, dpp),
-        6 => run::<6>(input, out, dpp),
-        7 => run::<7>(input, out, dpp),
-        8 => run::<8>(input, out, dpp),
-        _ => return false,
+        17 => run::<17>(buf, dpp),
+        18 => run::<18>(buf, dpp),
+        -1 => run::<-1>(buf, dpp),
+        -2 => run::<-2>(buf, dpp),
+        -3 => run::<-3>(buf, dpp),
+        1 => run::<1>(buf, dpp),
+        2 => run::<2>(buf, dpp),
+        3 => run::<3>(buf, dpp),
+        4 => run::<4>(buf, dpp),
+        5 => run::<5>(buf, dpp),
+        6 => run::<6>(buf, dpp),
+        7 => run::<7>(buf, dpp),
+        8 => run::<8>(buf, dpp),
+        _ => {}
     }
-    true
 }
 
-/// Port of extra2.c: decorr_stereo_pass() with `dir = -1`.
+/// Port of extra2.c: decorr_stereo_pass() with `dir = -1`: as `decorr_mono_pass_reverse()`,
+/// a forward pass over the reversed pairs (copied to `out`).
 fn decorr_stereo_pass_reverse(input: &[i32], out: &mut [i32], num_samples: usize, dpp: &mut DecorrPass) {
+    if stereo_fwd_term(dpp.term) && num_samples > 0 {
+        let len = num_samples.min(2048);
+        let reps = if num_samples < 2048 { 2048usize.div_ceil(num_samples) } else { 1 };
+        for _ in 0..reps {
+            for (o, x) in out[..len * 2].chunks_exact_mut(2).zip(input[..len * 2].chunks_exact(2).rev()) {
+                o.copy_from_slice(x);
+            }
+            decorr_stereo_pass_inplace(&mut out[..len * 2], dpp);
+        }
+        return;
+    }
     if num_samples < 2048 {
         let mut passes = 2048usize.div_ceil(num_samples);
         while passes > 0 {
@@ -975,7 +1316,7 @@ fn decorr_stereo_pass_reverse(input: &[i32], out: &mut [i32], num_samples: usize
 }
 
 /// Port of extra2.c: reverse_decorr().
-fn reverse_decorr(dpp: &mut DecorrPass) {
+pub(crate) fn reverse_decorr(dpp: &mut DecorrPass) {
     if dpp.term > MAX_TERM {
         let calc = |a: &[i32; 8], t: i32| {
             if t & 1 != 0 {
@@ -1052,7 +1393,8 @@ fn decorr_stereo_buffer(dps: &mut [DecorrPass; MAX_NTERMS], samples: &[i32], out
     decorr_stereo_pass(samples, outsamples, num_samples, &mut dp, 1);
 }
 
-/// Port of extra2.c: recurse_stereo().
+/// Port of extra2.c: recurse_stereo(). The candidate terms of a depth are evaluated together
+/// (`crate::search`) and then taken in C's order, with C's comparisons.
 fn recurse_stereo(ps: &mut PackStream, ctx: &PackCtx, info: &mut ExtraInfo, depth: usize, delta: i32, input_bits: u32) {
     let n = ps.block_samples as usize;
     let mut branches = ((ps.extra_flags & EXTRA_BRANCHES) >> 6) as i32 - depth as i32;
@@ -1062,6 +1404,8 @@ fn recurse_stereo(ps: &mut PackStream, ctx: &PackCtx, info: &mut ExtraInfo, dept
         branches = 1;
     }
 
+    let mut cands = [Cand { term: 0, delta }; 22];
+    let mut nc = 0;
     for term in -3..=18i32 {
         if term == 0 || (term > 8 && term < 17) {
             continue;
@@ -1075,13 +1419,32 @@ fn recurse_stereo(ps: &mut PackStream, ctx: &PackCtx, info: &mut ExtraInfo, dept
         if ctx.config_flags & CONFIG_FAST_FLAG != 0 && term > 4 && term < 17 {
             continue;
         }
-        info.dps[depth].term = term;
+        cands[nc] = Cand { term, delta };
+        nc += 1;
+    }
+    let cands = &cands[..nc];
+    let batched = n >= MIN_BATCH;
+    let mut res = [CandResult::default(); 22];
+    if batched {
+        info.batch.run(&info.sampleptrs[depth][..n * 2], n, true, cands, depth, info.log_limit, &mut res);
+    }
+
+    let mut improved = None;
+    for (k, c) in cands.iter().enumerate() {
+        info.dps[depth].term = c.term;
         info.dps[depth].delta = delta;
-        {
+        let mut bits = if batched {
+            let d = &mut info.dps[depth];
+            d.weight_a = res[k].weight_a;
+            d.weight_b = res[k].weight_b;
+            d.samples_a = res[k].samples_a;
+            d.samples_b = res[k].samples_b;
+            res[k].bits
+        } else {
             let (s, o) = pair(&mut info.sampleptrs, depth, depth + 1);
             decorr_stereo_buffer(&mut info.dps, s, o, n, depth);
-        }
-        let mut bits = log2buffer(&info.sampleptrs[depth + 1][..n * 2], info.log_limit);
+            log2buffer(&info.sampleptrs[depth + 1][..n * 2], info.log_limit)
+        };
         if bits != u32::MAX && ps.flags & HYBRID_FLAG == 0 {
             bits = bits.wrapping_add(log2overhead_stereo(info.dps[0].term, depth + 1));
         }
@@ -1089,28 +1452,41 @@ fn recurse_stereo(ps: &mut PackStream, ctx: &PackCtx, info: &mut ExtraInfo, dept
             info.best_bits = bits;
             ps.decorr_passes = [DecorrPass::default(); MAX_NTERMS];
             ps.decorr_passes[..depth + 1].copy_from_slice(&info.dps[..depth + 1]);
-            copy_vec(&mut info.sampleptrs, info.nterms + 1, depth + 1, n * 2);
-        }
-        term_bits[(term + 3) as usize] = bits;
-    }
-
-    while depth + 1 < info.nterms && branches > 0 {
-        branches -= 1;
-        let mut local_best_bits = input_bits;
-        let mut best_term = 0i32;
-        for (i, &tb) in term_bits.iter().enumerate() {
-            if tb != 0 && tb < local_best_bits {
-                local_best_bits = tb;
-                best_term = i as i32 - 3;
+            if batched {
+                improved = Some(k); // (only the last copy would survive)
+            } else {
+                copy_vec(&mut info.sampleptrs, info.nterms + 1, depth + 1, n * 2);
             }
         }
-        if best_term == 0 {
-            break;
+        term_bits[(c.term + 3) as usize] = bits;
+    }
+    if let Some(k) = improved {
+        let nt = info.nterms;
+        info.batch.residuals(k, &mut info.sampleptrs[nt + 1][..n * 2]);
+    }
+
+    // the branch loop of the C code; its choices are fixed by `term_bits` already
+    let (picks, npicks) = branch_picks(&term_bits, input_bits, branches, depth + 1 < info.nterms);
+    let kof = |t: i32| cands.iter().position(|c| c.term == t).unwrap_or(0);
+    if batched && npicks > 1 {
+        let mut ks = [0usize; 8];
+        for (j, p) in picks[1..npicks].iter().enumerate() {
+            ks[j] = kof(p.0);
         }
-        term_bits[(best_term + 3) as usize] = 0;
+        save_branches(info, depth, &ks[..npicks - 1], n * 2);
+    }
+    for (b, &(best_term, local_best_bits)) in picks[..npicks].iter().enumerate() {
         info.dps[depth].term = best_term;
         info.dps[depth].delta = delta;
-        {
+        if batched {
+            let k = kof(best_term);
+            let d = &mut info.dps[depth];
+            d.weight_a = res[k].weight_a;
+            d.weight_b = res[k].weight_b;
+            d.samples_a = res[k].samples_a;
+            d.samples_b = res[k].samples_b;
+            take_branch(info, depth, b, k, n * 2);
+        } else {
             let (s, o) = pair(&mut info.sampleptrs, depth, depth + 1);
             decorr_stereo_buffer(&mut info.dps, s, o, n, depth);
         }
@@ -1136,10 +1512,9 @@ fn delta_stereo(ps: &mut PackStream, info: &mut ExtraInfo) {
         while i < info.nterms && ps.decorr_passes[i].term != 0 {
             info.dps[i].term = ps.decorr_passes[i].term;
             info.dps[i].delta = d;
-            let (s, o) = pair(&mut info.sampleptrs, i, i + 1);
-            decorr_stereo_buffer(&mut info.dps, s, o, n, i);
             i += 1;
         }
+        buffer_chain(info, 0, i, n, true);
         let mut bits = log2buffer(&info.sampleptrs[i][..n * 2], info.log_limit);
         if bits != u32::MAX && ps.flags & HYBRID_FLAG == 0 {
             bits = bits.wrapping_add(log2overhead_stereo(ps.decorr_passes[0].term, i));
@@ -1162,10 +1537,9 @@ fn delta_stereo(ps: &mut PackStream, info: &mut ExtraInfo) {
         while i < info.nterms && ps.decorr_passes[i].term != 0 {
             info.dps[i].term = ps.decorr_passes[i].term;
             info.dps[i].delta = d;
-            let (s, o) = pair(&mut info.sampleptrs, i, i + 1);
-            decorr_stereo_buffer(&mut info.dps, s, o, n, i);
             i += 1;
         }
+        buffer_chain(info, 0, i, n, true);
         let mut bits = log2buffer(&info.sampleptrs[i][..n * 2], info.log_limit);
         if bits != u32::MAX && ps.flags & HYBRID_FLAG == 0 {
             bits = bits.wrapping_add(log2overhead_stereo(ps.decorr_passes[0].term, i));
@@ -1204,10 +1578,9 @@ fn sort_stereo(ps: &mut PackStream, info: &mut ExtraInfo) {
             info.dps[ri + 1] = ps.decorr_passes[ri];
             let mut i = ri;
             while i < info.nterms && ps.decorr_passes[i].term != 0 {
-                let (s, o) = pair(&mut info.sampleptrs, i, i + 1);
-                decorr_stereo_buffer(&mut info.dps, s, o, n, i);
                 i += 1;
             }
+            let filled = buffer_chain(info, ri, i, n, true);
             let mut bits = log2buffer(&info.sampleptrs[i][..n * 2], info.log_limit);
             if bits != u32::MAX && ps.flags & HYBRID_FLAG == 0 {
                 bits = bits.wrapping_add(log2overhead_stereo(ps.decorr_passes[0].term, i));
@@ -1218,6 +1591,11 @@ fn sort_stereo(ps: &mut PackStream, info: &mut ExtraInfo) {
                 ps.decorr_passes = [DecorrPass::default(); MAX_NTERMS];
                 ps.decorr_passes[..i].copy_from_slice(&info.dps[..i]);
                 copy_vec(&mut info.sampleptrs, info.nterms + 1, i, n * 2);
+                if !filled {
+                    // the next position starts from this stage's output (recomputed exactly)
+                    let (s, o) = pair(&mut info.sampleptrs, ri, ri + 1);
+                    decorr_stereo_buffer(&mut info.dps, s, o, n, ri);
+                }
             } else {
                 info.dps[ri] = ps.decorr_passes[ri];
                 info.dps[ri + 1] = ps.decorr_passes[ri + 1];
@@ -1230,7 +1608,7 @@ fn sort_stereo(ps: &mut PackStream, info: &mut ExtraInfo) {
 }
 
 /// Port of extra2.c: analyze_stereo().
-fn analyze_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &[i32], best_buffer: &mut [i32]) {
+fn analyze_stereo(ps: &mut PackStream, ctx: &PackCtx, bufs: &mut AnalyzeBufs, samples: &[i32], best_buffer: &mut [i32]) {
     let n = ps.block_samples as usize;
     let log_limit = log_limit(ps, ctx);
 
@@ -1241,13 +1619,7 @@ fn analyze_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &[i32], best_buff
     };
 
     let nterms = ps.num_terms;
-    let mut info = ExtraInfo {
-        sampleptrs: (0..nterms + 2).map(|_| vec![0i32; n * 2]).collect(),
-        dps: ps.decorr_passes,
-        nterms,
-        log_limit,
-        best_bits: 0,
-    };
+    let mut info = ExtraInfo::new(bufs, ps.decorr_passes, nterms, log_limit, n * 2);
     info.sampleptrs[0].copy_from_slice(&samples[..n * 2]);
 
     let mut i = 0;
@@ -1291,6 +1663,7 @@ fn analyze_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &[i32], best_buff
         i += 1;
     }
     ps.num_terms = i;
+    info.release(bufs);
 }
 
 /// Port of extra2.c: stereo_add_noise().
@@ -1351,7 +1724,14 @@ fn stereo_add_noise(ps: &mut PackStream, lptr: &mut [i32], rptr: &[i32]) {
 
 /// Port of extra2.c: execute_stereo() (arguments as for [`execute_mono`]); also decides
 /// `JOINT_STEREO` for the block.
-pub fn execute_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], mut no_history: bool, do_samples: bool) {
+pub fn execute_stereo(ps: &mut PackStream, ctx: &mut PackCtx, samples: &mut [i32], no_history: bool, do_samples: bool) {
+    let mut sc = std::mem::take(&mut ctx.search);
+    execute_stereo_in(ps, ctx, &mut sc, samples, no_history, do_samples);
+    ctx.search = sc;
+}
+
+/// [`execute_stereo`] with the scratch buffers taken out of the context.
+fn execute_stereo_in(ps: &mut PackStream, ctx: &PackCtx, sc: &mut Scratch, samples: &mut [i32], mut no_history: bool, do_samples: bool) {
     let num_samples = ps.block_samples as usize;
     let nv = num_samples * 2;
 
@@ -1376,10 +1756,13 @@ pub fn execute_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], m
 
     // (assigned at the start of every trial below, before any use)
     let mut save_decorr_passes: [DecorrPass; MAX_NTERMS];
-    let mut temp_buffer = [vec![0i32; nv], vec![0i32; nv]];
-    let mut best_buffer = vec![0i32; nv];
+    let Scratch { temp: temp_buffer, best: best_buffer, source: base, js: js_buffer, an } = sc;
+    for t in temp_buffer.iter_mut() {
+        t.resize(nv, 0);
+    }
+    best_buffer.resize(nv, 0);
     let mut noisy_buffer: Option<Vec<i32>> = None;
-    let mut js_buffer: Option<Vec<i32>> = None;
+    let mut js_built = false;
     let mut best_size = u32::MAX;
 
     if ps.num_passes > 1 && ps.flags & HYBRID_FLAG != 0 {
@@ -1404,9 +1787,15 @@ pub fn execute_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], m
         ps.mask_decorr = 0;
     }
 
-    let base: Vec<i32> = match &noisy_buffer {
-        Some(nb) => nb.clone(),
-        None => samples[..nv].to_vec(),
+    base.clear();
+    base.extend_from_slice(noisy_buffer.as_deref().unwrap_or(&samples[..nv]));
+    // the joint-stereo (mid/side) version of `base`, made when first needed
+    let make_js = |js: &mut Vec<i32>, base: &[i32]| {
+        js.clear();
+        js.extend(base.chunks_exact(2).flat_map(|p| {
+            let l = p[0].wrapping_sub(p[1]);
+            [l, p[1].wrapping_add(l >> 1)]
+        }));
     };
 
     let mut pi = 0;
@@ -1429,40 +1818,27 @@ pub fn execute_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], m
 
         loop {
             if force_js || (wpds.joint_stereo && !force_ts) {
-                if js_buffer.is_none() {
-                    let mut jb = base.clone();
-                    for p in jb.chunks_exact_mut(2) {
-                        p[0] = p[0].wrapping_sub(p[1]);
-                        p[1] = p[1].wrapping_add(p[0] >> 1);
-                    }
-                    js_buffer = Some(jb);
+                if !js_built {
+                    make_js(js_buffer, base);
+                    js_built = true;
                 }
-                temp_buffer[0].copy_from_slice(js_buffer.as_ref().unwrap());
+                temp_buffer[0].copy_from_slice(js_buffer);
             } else {
-                temp_buffer[0].copy_from_slice(&base);
+                temp_buffer[0].copy_from_slice(base);
             }
 
             save_decorr_passes = [DecorrPass::default(); MAX_NTERMS];
-            j = 0;
-            while j < nterms {
-                let mut tdp = DecorrPass { delta: wpds.delta, term: wpds.terms[j] as i32, ..Default::default() };
-                if tdp.term < 0 && ps.flags & CROSS_DECORR == 0 {
-                    tdp.term = -3;
+            for (j, sp) in save_decorr_passes[..nterms].iter_mut().enumerate() {
+                sp.delta = wpds.delta;
+                sp.term = wpds.terms[j] as i32;
+                if sp.term < 0 && ps.flags & CROSS_DECORR == 0 {
+                    sp.term = -3;
                 }
-                let (a, b) = temp_buffer.split_at_mut(1);
-                let (src, dst): (&[i32], &mut [i32]) = if j & 1 == 0 { (&a[0], &mut b[0]) } else { (&b[0], &mut a[0]) };
-                decorr_stereo_pass_reverse(src, dst, num_samples, &mut tdp);
-                if j != 0 {
-                    tdp.samples_a = [0; 8];
-                    tdp.samples_b = [0; 8];
-                } else {
-                    reverse_decorr(&mut tdp);
-                }
-                save_decorr_passes[j] = tdp;
-                decorr_stereo_pass(src, dst, num_samples, &mut tdp, 1);
-                j += 1;
             }
-            size = log2buffer(&temp_buffer[j & 1], log_limit);
+            let (a, b) = temp_buffer.split_at_mut(1);
+            chain(&mut a[0], &mut b[0], num_samples, true, &mut save_decorr_passes[..nterms], Seed::Execute);
+            j = 0;
+            size = log2buffer(&temp_buffer[j], log_limit);
             if size == u32::MAX && nterms != 0 {
                 nterms >>= 1;
             } else {
@@ -1475,7 +1851,7 @@ pub fn execute_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], m
         }
 
         if size < best_size {
-            best_buffer.copy_from_slice(&temp_buffer[j & 1]);
+            best_buffer.copy_from_slice(&temp_buffer[j]);
             ps.decorr_passes = save_decorr_passes;
             ps.num_terms = nterms;
             ps.best_decorr = c;
@@ -1497,34 +1873,25 @@ pub fn execute_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], m
     }
 
     if ctx.xmode > 3 {
-        let src: Vec<i32> = if ps.flags & JOINT_STEREO != 0 {
-            match &js_buffer {
-                Some(j) => j.clone(),
-                None => {
-                    // (cannot happen in C: JOINT_STEREO implies js_buffer was built)
-                    let mut jb = base.clone();
-                    for p in jb.chunks_exact_mut(2) {
-                        p[0] = p[0].wrapping_sub(p[1]);
-                        p[1] = p[1].wrapping_add(p[0] >> 1);
-                    }
-                    jb
-                }
+        let src: &[i32] = if ps.flags & JOINT_STEREO != 0 {
+            if !js_built {
+                // (cannot happen in C: JOINT_STEREO implies js_buffer was built)
+                make_js(js_buffer, base);
             }
-        } else if let Some(nb) = &noisy_buffer {
-            nb.clone()
+            js_buffer
         } else {
-            samples[..nv].to_vec()
+            base
         };
-        analyze_stereo(ps, ctx, &src, &mut best_buffer);
+        analyze_stereo(ps, ctx, an, src, best_buffer);
     }
 
     if do_samples {
-        samples[..nv].copy_from_slice(&best_buffer);
+        samples[..nv].copy_from_slice(best_buffer);
     }
 
     if ctx.xmode > 3 || no_history || ps.joint_stereo != ps.decorr_specs[ps.best_decorr].joint_stereo {
         ps.joint_stereo = ps.decorr_specs[ps.best_decorr].joint_stereo;
-        scan_word(&mut ps.w, ps.flags, ps.bits, &best_buffer, num_samples, -1);
+        scan_word(&mut ps.w, ps.flags, ps.bits, best_buffer, num_samples, -1);
     }
 }
 
@@ -1532,7 +1899,243 @@ pub fn execute_stereo(ps: &mut PackStream, ctx: &PackCtx, samples: &mut [i32], m
 #[cfg(test)]
 mod tests {
     use super::PORTABLE_MIN_LOG_LIMIT;
-    use crate::utils::{log2buffer, wp_log2};
+    use crate::search::{Batch, Cand, CandResult};
+    use crate::utils::{log2buffer, wp_log2, DecorrPass, MAX_NTERMS};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+    }
+
+    /// Random audio-like or extreme input: a random walk of `bits` bits, sometimes with
+    /// full-scale spikes, silence or constant runs.
+    fn input(rng: &mut Rng, len: usize, bits: u32) -> Vec<i32> {
+        let kind = rng.next() % 4;
+        let mut acc: i64 = 0;
+        let max = (1i64 << (bits - 1)) - 1;
+        (0..len)
+            .map(|i| {
+                let r = rng.next();
+                match kind {
+                    0 => ((r >> 20) as i32) >> (32 - bits),
+                    1 => {
+                        acc = (acc + ((r >> 40) as i64 % (max / 8 + 2)) - max / 16).clamp(-max - 1, max);
+                        acc as i32
+                    }
+                    2 => {
+                        if r % 17 == 0 {
+                            [i32::MIN, i32::MAX, (max) as i32, (-max - 1) as i32][(r >> 8) as usize % 4]
+                        } else {
+                            ((r >> 33) as i32 % 5) - 2
+                        }
+                    }
+                    _ => {
+                        if (i / 64) % 2 == 0 {
+                            0
+                        } else {
+                            ((r >> 20) as i32) >> (32 - bits)
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// The batched candidate evaluation (`crate::search::Batch`, with the SIMD kernels of
+    /// this CPU, or the scalar kernel with `WAVPACK_RS_NO_SIMD=1`) against extra1.c /
+    /// extra2.c's one-candidate code (`decorr_*_buffer()` + `log2buffer()`): seeded state,
+    /// score and residuals of every candidate, on random inputs (block lengths around 2048
+    /// and the head length, blocks of <= 4 bits, extremes), every term, delta 0..7, both
+    /// tindex cases and both limit behaviours.
+    #[test]
+    fn batched_candidates_match_one_by_one() {
+        let mut rng = Rng(99);
+        let mut batch = Batch::default();
+        let mut cases = 0usize;
+        for round in 0..900 {
+            let stereo = round % 2 == 1;
+            let n = match round % 5 {
+                0 => 16 + (rng.next() % 40) as usize,
+                1 => 2000 + (rng.next() % 100) as usize,
+                2 => 100 + (rng.next() % 900) as usize,
+                3 => 2048,
+                _ => 3000 + (rng.next() % 2000) as usize,
+            };
+            let bits = [2, 3, 4, 8, 16, 20, 24, 28, 31, 32][(round / 2) % 10];
+            let s = if stereo { 2 } else { 1 };
+            let samples = input(&mut rng, n * s, bits);
+            let delta = (rng.next() % 8) as i32;
+            let terms: Vec<i32> = if stereo {
+                vec![-3, -2, -1, 1, 2, 3, 4, 5, 6, 7, 8, 17, 18]
+            } else {
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 17, 18]
+            };
+            // a random subset (the search skips some terms) in C's order
+            let terms: Vec<i32> = terms.into_iter().filter(|_| rng.next() % 5 != 0).collect();
+            if terms.is_empty() {
+                continue;
+            }
+            let cands: Vec<Cand> = terms.iter().map(|&term| Cand { term, delta }).collect();
+            let tindex = if rng.next() % 2 == 0 { 0 } else { 1 + (rng.next() % 4) as usize };
+            let mag = (rng.next() % 28) as i32;
+            let mut limit = ((mag + 4) * 256).min(super::LOG_LIMIT);
+            if rng.next() % 2 == 0 {
+                limit = limit.max(PORTABLE_MIN_LOG_LIMIT);
+            }
+            if rng.next() % 8 == 0 {
+                limit = 0;
+            }
+            let mut res = vec![CandResult::default(); cands.len()];
+            batch.run(&samples, n, stereo, &cands, tindex, limit, &mut res);
+            let mut got = vec![0i32; n * s];
+            for (k, c) in cands.iter().enumerate() {
+                let mut dps = [DecorrPass::default(); MAX_NTERMS];
+                dps[tindex] = DecorrPass { term: c.term, delta: c.delta, ..Default::default() };
+                let mut out = vec![0i32; n * s];
+                if stereo {
+                    super::decorr_stereo_buffer(&mut dps, &samples, &mut out, n, tindex);
+                } else {
+                    super::decorr_mono_buffer(&samples, &mut out, n, &mut dps, tindex);
+                }
+                let want_bits = super::log2buffer(&out, limit);
+                let d = &dps[tindex];
+                let r = &res[k];
+                let ctx = format!("round {round} stereo={stereo} n={n} bits={bits} term={} delta={delta} tindex={tindex} limit={limit}", c.term);
+                assert_eq!(r.bits, want_bits, "{ctx}: score");
+                assert_eq!((r.weight_a, r.samples_a), (d.weight_a, d.samples_a), "{ctx}: state A");
+                if stereo {
+                    assert_eq!((r.weight_b, r.samples_b), (d.weight_b, d.samples_b), "{ctx}: state B");
+                }
+                batch.residuals(k, &mut got);
+                assert_eq!(got, out, "{ctx}: residuals");
+                cases += 1;
+            }
+        }
+        eprintln!("batched_candidates_match_one_by_one: {cases} candidates identical (SIMD level {:?})", crate::simd::level());
+    }
+
+    /// The C pass over the block one stage at a time: `decorr_*_pass_reverse()` with the
+    /// C loop run backwards (`dir = -1`, the code path the fast reversed-copy version
+    /// replaces), then the forward pass; returns the output and the seeded stages.
+    fn chain_reference(input: &[i32], n: usize, stereo: bool, stages: &[DecorrPass], execute: bool, tbase: usize) -> (Vec<i32>, Vec<DecorrPass>) {
+        let s = if stereo { 2 } else { 1 };
+        let mut buf = input[..n * s].to_vec();
+        let mut out = vec![0i32; n * s];
+        let mut seeded = Vec::new();
+        for (j, st) in stages.iter().enumerate() {
+            let pre_delta = if execute {
+                st.delta
+            } else if st.delta == 7 {
+                7
+            } else if st.delta < 2 {
+                3
+            } else {
+                st.delta + 1
+            };
+            let mut dp = DecorrPass { term: st.term, delta: pre_delta, ..Default::default() };
+            let (len, reps) = if n < 2048 { (n, 2048usize.div_ceil(n)) } else { (2048, 1) };
+            for _ in 0..reps {
+                if stereo {
+                    super::decorr_stereo_pass(&buf, &mut out, len, &mut dp, -1);
+                } else {
+                    super::decorr_mono_pass(&buf, &mut out, len, &mut dp, -1);
+                }
+            }
+            dp.delta = st.delta;
+            if (execute && j == 0) || (!execute && tbase + j == 0) {
+                if stereo {
+                    super::reverse_decorr(&mut dp);
+                } else {
+                    super::reverse_mono_decorr(&mut dp);
+                }
+            } else {
+                dp.samples_a = [0; 8];
+                dp.samples_b = [0; 8];
+            }
+            seeded.push(dp);
+            if stereo {
+                super::decorr_stereo_pass(&buf, &mut out, n, &mut dp, 1);
+            } else {
+                super::decorr_mono_pass(&buf, &mut out, n, &mut dp, 1);
+            }
+            std::mem::swap(&mut buf, &mut out);
+        }
+        (buf, seeded)
+    }
+
+    /// `chain()` (seeding by reversed copies, the first 2048 samples stage by stage, the
+    /// rest fused: `crate::decorr` / the AVX2 mono chain kernel) against the C order of
+    /// passes, for execute_*() and decorr_*_buffer() seeding, mono and stereo, random term
+    /// lists, deltas and block lengths (around the 2048-sample seeding range); plus the
+    /// mono chain kernel against `crate::decorr::decorr_mono_buffer` directly.
+    #[test]
+    fn chained_passes_match_one_at_a_time() {
+        let mut rng = Rng(1234);
+        let mut cases = 0usize;
+        for round in 0..600 {
+            let stereo = round % 2 == 1;
+            let n = match round % 4 {
+                0 => 1 + (rng.next() % 300) as usize,
+                1 => 2040 + (rng.next() % 20) as usize,
+                2 => 2048 + (rng.next() % 3000) as usize,
+                _ => 5000 + (rng.next() % 3000) as usize,
+            };
+            let bits = [4, 8, 16, 20, 24, 28, 32][(round / 2) % 7];
+            let s = if stereo { 2 } else { 1 };
+            let samples = input(&mut rng, n * s, bits);
+            let valid: &[i32] = if stereo { &[-3, -2, -1, 1, 2, 3, 4, 5, 6, 7, 8, 17, 18] } else { &[1, 2, 3, 4, 5, 6, 7, 8, 17, 18] };
+            let k = 1 + (rng.next() % 16) as usize;
+            let execute = round % 3 != 0;
+            let delta = 1 + (rng.next() % 7) as i32;
+            let stages: Vec<DecorrPass> = (0..k)
+                .map(|_| DecorrPass {
+                    term: valid[(rng.next() % valid.len() as u64) as usize],
+                    delta: if execute { delta } else { 1 + (rng.next() % 7) as i32 },
+                    ..Default::default()
+                })
+                .collect();
+            let tbase = if execute { 0 } else { (rng.next() % 3) as usize };
+            let (want, seeded) = chain_reference(&samples, n, stereo, &stages, execute, tbase);
+            let mut buf = samples.clone();
+            let mut tmp = vec![0i32; n * s];
+            let mut st = stages.clone();
+            let seed = if execute { super::Seed::Execute } else { super::Seed::Buffer(tbase) };
+            super::chain(&mut buf, &mut tmp, n, stereo, &mut st, seed);
+            let ctx = format!("round {round} stereo={stereo} n={n} bits={bits} execute={execute} terms={:?}", stages.iter().map(|d| d.term).collect::<Vec<_>>());
+            assert_eq!(buf, want, "{ctx}: output");
+            for (a, b) in st.iter().zip(&seeded) {
+                assert_eq!((a.weight_a, a.samples_a), (b.weight_a, b.samples_a), "{ctx}: seeded A");
+                if stereo {
+                    assert_eq!((a.weight_b, a.samples_b), (b.weight_b, b.samples_b), "{ctx}: seeded B");
+                }
+            }
+            cases += 1;
+
+            // the mono chain kernel on its own, from random (extreme) states
+            if !stereo && k <= 16 {
+                let mut passes = stages.clone();
+                for p in passes.iter_mut() {
+                    p.weight_a = if rng.next() % 4 == 0 { rng.next() as i32 } else { (rng.next() % 2049) as i32 - 1024 };
+                    for v in p.samples_a.iter_mut() {
+                        *v = rng.next() as i32 >> (rng.next() % 32);
+                    }
+                }
+                let mut want = samples.clone();
+                crate::decorr::decorr_mono_buffer(&mut want, &mut passes.clone(), n);
+                let mut got = samples.clone();
+                if crate::simd::mono_chain(&mut got, &passes) {
+                    assert_eq!(got, want, "{ctx}: mono chain kernel");
+                }
+            }
+        }
+        eprintln!("chained_passes_match_one_at_a_time: {cases} chains identical (SIMD level {:?})", crate::simd::level());
+    }
 
     /// libwavpack's portable C `log2buffer()` (entropy_utils.c): the per-value log is
     /// `wp_log2(|value|)`, and the limit is checked only for values >= 256 after rounding.

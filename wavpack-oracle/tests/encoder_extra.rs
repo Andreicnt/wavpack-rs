@@ -43,7 +43,7 @@ fn encode_extra_modes() {
                             if std::env::var("WV_VERBOSE").is_ok() {
                                 eprintln!("{label}: rs={} c={} ({diff:+.3}%)", rs.len(), c.len());
                             }
-                            assert!(std::env::var("WV_NOASSERT").is_ok() || diff.abs() <= 1.0 || c.len() < 2000, "{label}: size differs {diff:.3}%");
+                            assert!(std::env::var("WV_NOASSERT").is_ok(), "{label}: not byte-identical to libwavpack ({diff:+.3}%)");
                         }
                     }
                 }
