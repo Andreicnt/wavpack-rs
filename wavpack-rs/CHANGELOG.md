@@ -6,93 +6,113 @@ All notable changes to this project are documented here. The format follows
 
 ## [1.0.1] - 2026-12-12
 
-A fix for multichannel files whose header names no speakers, and byte identity with the
-`wavpack` program for headers above 1 MB. The audio coding is unchanged; all crates move
-to 1.0.1 together.
+Multichannel streams now carry the channel mask the official `wavpack` program writes, and
+streams are byte-identical to the program's for headers above 1 MB too. The audio coding
+is unchanged. All crates of the repository move to 1.0.1 together.
 
 ### Fixed
 
-wavpack-container:
+- **Multichannel streams whose source header names no speakers were written with
+  `channel_mask` 0; the mask is now derived as the official `wavpack` CLI derives it, so
+  decoders such as FFmpeg accept the streams.** `wavpack_container::Layout::encode_config`
+  gave the encoder mask 0 for 3 to 18 channels when the header had a mask field set to
+  0. FFmpeg (6.1 and 8.0 tested) refuses a WavPack stream with more than 2 channels and
+  mask 0 in short form ("Insufficient channel information"). The rules now (CLI 5.8.1,
+  `cli/riff.c`, `wave64.c`, `aiff.c`, `dsf.c`, `dsdiff.c`):
 
-- `Layout::encode_config` no longer gives the encoder channel mask 0 for 3 to 18 channels.
-  A `WAVE_FORMAT_EXTENSIBLE` header with `dwChannelMask` 0 (WAV, BWF, RF64, BW64, Wave64)
-  or a DSDIFF file without speaker names used to make a stream with mask 0, which is valid
-  WavPack but which FFmpeg refuses ("Insufficient channel information"). Such files are now
-  encoded with the mask the `wavpack` CLI gives a header without the field, `(1 << n) - 1`
-  (6 channels 0x3F, 8 channels 0xFF): the stream is byte-identical to the one
-  `wavpack --channel-order=FL,FR,FC,...` (the first n speakers) writes. The stored header,
-  and so the file `wvunpack` restores, is unchanged. Above 18 channels the mask is left as
-  the CLI derives it.
-- `Layout::encode_config` sets the new `EncodeConfig::wrapper_before_config`, so that a
-  header above 1,000,000 bytes (an ADM `axml` of a few MB, say) is stored exactly as the
-  `wavpack` program stores it: the CLI gives the header to libwavpack before the
-  configuration, and the metadata-only blocks completed meanwhile carry stream version
-  0x407 and an unknown length. Such streams used to differ from the CLI's in those block
-  headers only.
-- Wave64: the `fmt ` chunk is read as `wave64.c` reads it (rounded up to 8 bytes, `cbSize`
-  ignored), so the channel mask, the extensible sub-format and the valid bits are the CLI's
-  for every `fmt ` chunk size.
+  | Source | Mask |
+  |---|---|
+  | WAV / RF64 / BW64 without a mask field (`fmt ` chunk under 40 bytes or `cbSize` < 6; Wave64: under 40 bytes) | default: mono 0x4, stereo 0x3, 3..=18 channels `(1 << n) - 1`, more 0x3FFFF |
+  | `WAVE_FORMAT_EXTENSIBLE` with a non-zero `dwChannelMask` | that mask, unchanged (any number of speakers) |
+  | `WAVE_FORMAT_EXTENSIBLE` with `dwChannelMask` 0, 3..=18 channels | **new:** the default `(1 << n) - 1` (was 0) |
+  | `WAVE_FORMAT_EXTENSIBLE` with `dwChannelMask` 0, 1-2 or more than 18 channels | 0, as the CLI |
+  | AIFF / AIFF-C | the default |
+  | DSF | from the channel type (0x4, 0x3, 0x7, 0x33, 0xF, 0x37, 0x3F) |
+  | DSDIFF | the speakers named in `CHNL`; **new:** none named, 3..=18 channels: the default (was 0) |
+
+  The CLI itself writes 0 for an extensible header with mask 0; the new stream is the one
+  `wavpack --channel-order=FL,FR,FC,...` (the first n speakers) writes, byte for byte.
+  `Layout::channel_mask` still holds the CLI's header-derived value.
+- **Headers above 1 MB** (an ADM `axml` of a few MB, say) are stored exactly as the
+  `wavpack` program stores them: it hands the header to libwavpack before the
+  configuration, so the metadata-only blocks completed meanwhile carry stream version
+  0x407 and an unknown length. `Layout::encode_config` now sets the new
+  `EncodeConfig::wrapper_before_config`; such streams used to differ from the CLI's in
+  those block headers only.
+- **Wave64:** the `fmt ` chunk is read as `wave64.c` reads it (rounded up to 8 bytes,
+  `cbSize` ignored), so mask, sub-format and valid bits follow the CLI for every chunk size.
+
+### Who is affected
+
+Streams of 3 to 18 channels made with `Layout::encode_config` (wavpack-container 0.2.0 to
+1.0.0) from a `WAVE_FORMAT_EXTENSIBLE` WAV / BWF / RF64 / BW64 / Wave64 whose
+`dwChannelMask` is 0, or from a DSDIFF file without speaker names. Non-extensible PCM
+files already got the default mask. The audio and the stored header were always lossless:
+every such file decodes and restores bit for bit; only some players refuse it. The same
+applies to `.wv` files the official `wavpack` made from such sources.
+
+### Repairing existing files
+
+No re-encoding is needed. The mask lives in the `ID_CHANNEL_INFO` (0x0D) sub-block of
+every block that starts a frame (`INITIAL_BLOCK`): one byte with the channel count followed
+by up to four mask bytes, little-endian, or, above 8 streams, a 6- or 7-byte form whose
+bytes 3..=5 (and 6) are the mask. A repair rewrites that sub-block in each such block,
+updates the block size (`ckSize`) when the sub-block's length changes, and recomputes the
+block's `ID_BLOCK_CHECKSUM`; every other byte stays as it is, and decoding before and after
+gives the same samples and wrapper (check the stored MD5, or a whole-file hash).
+`wvcrosscheck` now also compares every mode with the `wavpack` program: the channel mask
+must be the CLI's, otherwise the file is FATAL.
 
 ### Added
 
-wavpack-rs:
+- wavpack-rs: `EncodeConfig::wrapper_before_config` (default `false`, the library order;
+  `EncodeConfig` is `#[non_exhaustive]`). wavpack-cffi's `CEncoder` and the oracle follow
+  it.
+- wavpack-container: `default_channel_mask(channels)` and `Layout::encode_channel_mask()`.
+- wvcrosscheck: `--cli PATH` / `--no-cli` (default: `wavpack` on the PATH when it is
+  5.8.1), run with `--no-threads` (see below); per mode a `cli` record (bytes identical,
+  both masks) and a summary section.
 
-- `EncodeConfig::wrapper_before_config` (default `false`, the library order): store the
-  wrapper header as the `wavpack` program does (see above). wavpack-cffi's `CEncoder` and
-  the oracle follow it.
+### Tests
 
-wavpack-container:
-
-- `default_channel_mask(channels)`: the CLI's mask for a header that names no speakers
-  (mono 0x4, stereo 0x3, 3..=18 channels `(1 << n) - 1`, more 0x3FFFF).
-- `Layout::encode_channel_mask()`: the mask `encode_config` uses. `Layout::channel_mask`
-  is still exactly the mask the CLI derives from the header (documented per container).
-
-wavpack-oracle, wvcrosscheck (test tools):
-
-- `wavpack-oracle/tests/channel_mask_cli.rs`: WAV files of 1..=20, 24, 32, 48, 64, 128,
-  255 and 256 channels (non-extensible, and extensible with mask 0), extensible headers
-  with a real mask / fewer / more speakers than channels, ADM BW64 / RF64 files (`axml` +
-  `chna` + `dbmd`, PCM format tag and extensible, 2 to 256 channels, `axml` up to 2 MB),
-  Wave64, AIFF/AIFF-C, DSF and DSDIFF are encoded with wavpack-container's configuration
-  and with the `wavpack` 5.8.1 program (`--no-threads`): the `.wv` files must be
-  byte-identical, decode to the same channel mask, and `wvunpack` must restore ours
-  exactly. Above 256 channels, where the CLI takes raw PCM only, 257 to 4096 channels are
-  compared with `wavpack --raw-pcm-ex` (the RIFF header it makes up included). A third test
-  decodes the files with FFmpeg when it is installed (CI: Ubuntu's FFmpeg 6.1.1) and
-  requires the exact samples for every stream whose mask names its channels.
-  `WAVPACK_TEST_MANY_CHANNELS=1` makes every file long enough for several blocks.
-- wvcrosscheck's `many_channels_vs_libwavpack` (with `WAVPACK_TEST_MANY_CHANNELS=1`): 1 to
-  4096 channels and ADM files with `axml` of 2, 15 and 17 MB against libwavpack and the CLI.
-- wvcrosscheck compares every mode with the `wavpack` program as well (`--cli PATH`; by
-  default `wavpack` on the PATH when it is 5.8.1; `--no-cli`): byte identity, and the
-  channel mask, a difference in which is FATAL. Until now it compared wavpack-rs only with
-  libwavpack given the same configuration, so a wrong configuration could not show.
+- `wavpack-oracle/tests/channel_mask_cli.rs`, byte identity with `wavpack --no-threads`
+  5.8.1 plus an exact restore by the official `wvunpack`: WAV of 1..=20, 24, 32, 48, 64,
+  128, 255 and 256 channels (non-extensible, and extensible with mask 0); extensible masks
+  with fewer or more speakers than channels; ADM BW64 / RF64 (`axml` + `chna` + `dbmd`,
+  PCM format tag and extensible, 2 to 256 channels, `axml` up to 2 MB); Wave64, AIFF /
+  AIFF-C, DSF, DSDIFF. 257 to 4096 channels, which the CLI takes only as raw PCM, against
+  `wavpack --raw-pcm-ex`. 175 encodes and 8 raw streams, all byte-identical.
+- FFmpeg acceptance (same file, CI on Linux with the distribution's FFmpeg): every stream
+  whose mask names exactly its channels decodes to the exact samples (56 files of 1 to 18
+  channels, among them ADM files of 2 to 16 channels).
+- `WAVPACK_TEST_MANY_CHANNELS=1`: files of several blocks per count, and wvcrosscheck's
+  `many_channels_vs_libwavpack` (1 to 4096 channels, ADM up to 4096 channels, `axml` of 2,
+  15 and 17 MB) against libwavpack and the CLI.
 
 ### Found in the CLI (5.8.1), kept for byte identity
 
-- Above 18 channels without speakers named (non-extensible header, AIFF, raw PCM) the mask
-  is 0x3FFFF and the other channels are unassigned; nothing else is stored (no
-  `QMODE_CHANS_UNASSIGNED`, which is never written to a stream, no channel identities: the
-  CLI passes identities only for CAF files). The CLI takes at most 256 channels from a
-  file (`WAVPACK_MAX_CLI_CHANS`), 4096 from raw PCM (`--raw-pcm-ex`); wavpack-container
-  takes up to 4096 from any container.
-- Samples per block: 12,000 at 48 kHz once `rate / 4 * channels` exceeds 75,000 (the block
-  is halved down to 12,000, never below), so a 4096-channel block holds 12,000 frames
-  (libwavpack buffers up to 1.5 blocks, 73.7 million samples, about 295 MB as 32-bit
-  integers; wavpack-rs the same).
-- By default the CLI packs mono and stereo files on worker threads, one block each, every
-  block starting without the previous block's encoder state: its `.wv` of a mono or stereo
-  file longer than a block depends on the number of CPUs. `--no-threads` gives the
-  single-threaded stream, which libwavpack's API and wavpack-rs produce. Multichannel files
-  come out the same either way.
-- An extensible header's `dwChannelMask` is used as it is. With fewer speakers than channels
-  (8 channels, mask 0x3F) the stream is valid and FFmpeg refuses it ("Channel mask does not
-  match"); with more speakers than channels (4 channels, mask 0x3F) neither libwavpack's
-  reader nor wavpack-rs reads the stream back ("not compatible with this version of WavPack
-  file"), so a verifying writer refuses it.
-- More than 18 channels without speakers named get mask 0x3FFFF (18 speakers), which FFmpeg
-  refuses as well.
+- Above 18 channels the mask is 0x3FFFF and the other channels are unassigned; nothing
+  else is stored (`QMODE_CHANS_UNASSIGNED` is never written to a stream, and the CLI
+  passes channel identities only for CAF). FFmpeg refuses these streams (mask and channel
+  count disagree); it does read extensible-mask-0 streams of 19 to 64 channels, and
+  refuses 128 channels and more whatever the mask. The CLI takes at most 256 channels from
+  a file, 4096 from raw PCM; wavpack-container takes up to 4096 from any container.
+- An extensible mask with fewer speakers than channels is kept (FFmpeg refuses the
+  stream); with more speakers than channels, neither libwavpack nor wavpack-rs reads the
+  CLI's stream back ("not compatible with this version of WavPack file").
+- 4096 channels at 48 kHz: 12,000 frames per block (the block shrinks with the channel
+  count, never below 12,000); libwavpack buffers up to 1.5 blocks.
+- By default the CLI packs mono and stereo files on worker threads, each block starting
+  without the previous block's state, so its `.wv` of such a file depends on the number of
+  CPUs. `--no-threads` gives the single-threaded stream that libwavpack's API and
+  wavpack-rs produce; multichannel files are the same either way.
+
+### Upgrading
+
+Drop-in. Code that builds `EncodeConfig` with `EncodeConfig::new` is unaffected. Streams
+from `Layout::encode_config` change only for the affected inputs above (mask, and with it
+the stereo pairing of the channels) and for headers above 1 MB (block headers); files
+written by earlier versions stay valid and can be repaired as described.
 
 ## [1.0.0] - 2026-12-06
 

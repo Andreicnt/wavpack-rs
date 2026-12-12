@@ -1,0 +1,49 @@
+# Keep the notes of a published release in step with wavpack-rs/CHANGELOG.md: when the
+# CHANGELOG (or ci/release-notes.sh) changes on main, the newest version of the CHANGELOG,
+# if it has a GitHub release, gets its notes rewritten from it (with the release's
+# SHA256SUMS). Runnable by hand for any tag.
+name: Release notes
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - wavpack-rs/CHANGELOG.md
+      - ci/release-notes.sh
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "tag (e.g. v1.0.1); empty: the newest version in the CHANGELOG"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rewrite the release notes from the CHANGELOG
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$TAG" ]; then
+            tags="$TAG"
+          else
+            tags=$(sed -n 's/^## \[\([0-9][0-9.]*\)\].*/v\1/p' wavpack-rs/CHANGELOG.md | head -1)
+          fi
+          for t in $tags; do
+            if ! gh release view "$t" >/dev/null 2>&1; then
+              echo "$t: no release"
+              continue
+            fi
+            rm -rf "$RUNNER_TEMP/sums" && mkdir -p "$RUNNER_TEMP/sums"
+            gh release download "$t" -p SHA256SUMS -D "$RUNNER_TEMP/sums" || true
+            ci/release-notes.sh "$t" "$RUNNER_TEMP/sums/SHA256SUMS" > "$RUNNER_TEMP/notes.md"
+            gh release edit "$t" --title "wavpack-rs ${t#v}" --notes-file "$RUNNER_TEMP/notes.md"
+            echo "$t: notes updated"
+          done
