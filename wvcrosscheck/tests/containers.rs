@@ -147,3 +147,65 @@ fn big_trailer_is_a_limit() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "temp directory must be left empty");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Multichannel files against the official `wavpack` program (skipped without wavpack
+/// 5.8.1 on the PATH): every mode's wv(R) must be byte-identical to the CLI's `.wv` and
+/// have its channel mask. Extensible headers with `dwChannelMask` 0 and DSDIFF without
+/// speaker names (3..=18 channels) are compared with `wavpack --channel-order=FL,FR,...`;
+/// a stream with mask 0 there is what FFmpeg refuses.
+#[test]
+fn channel_masks_match_the_cli() {
+    let ok = Command::new("wavpack").arg("--version").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "wavpack 5.8.1"));
+    if !ok {
+        println!("SKIPPED: no wavpack 5.8.1 on the PATH");
+        return;
+    }
+    let base = tmpdir("masks");
+    let corpus = base.join("corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    let files: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("pcm8.wav", wav(b"RIFF", &fmt_chunk(8, 48000, 3, 24, 1, None), &pcm(9000, 8, 3, 0, 1), &[], b""), "0xff"),
+        ("pcm6_16.wav", wav(b"RIFF", &fmt_chunk(6, 48000, 2, 16, 1, None), &pcm(9000, 6, 2, 0, 2), &[], b""), "0x3f"),
+        ("ext0_8.wav", wav(b"RIFF", &fmt_chunk(8, 48000, 3, 24, 1, Some((24, 0))), &pcm(9000, 8, 3, 0, 3), &[], b""), "0xff"),
+        ("ext0_6.wav", wav(b"RIFF", &fmt_chunk(6, 48000, 3, 24, 1, Some((24, 0))), &pcm(9000, 6, 3, 0, 4), &[], b""), "0x3f"),
+        ("ext_63f.wav", wav(b"RIFF", &fmt_chunk(8, 48000, 3, 24, 1, Some((24, 0x63f))), &pcm(9000, 8, 3, 0, 5), &[], b""), "0x63f"),
+        ("ext_3f_of_8.wav", wav(b"RIFF", &fmt_chunk(8, 48000, 3, 24, 1, Some((24, 0x3f))), &pcm(9000, 8, 3, 0, 6), &[], b""), "0x3f"),
+        ("pcm20.wav", wav(b"RIFF", &fmt_chunk(20, 48000, 2, 16, 1, None), &pcm(3000, 20, 2, 0, 7), &[], b""), "0x3ffff"),
+        ("ext0_20.wav", wav(b"RIFF", &fmt_chunk(20, 48000, 2, 16, 1, Some((16, 0))), &pcm(3000, 20, 2, 0, 8), &[], b""), "0x0"),
+        ("ext0_8.w64", wavpack_container::testfiles::w64(&fmt_chunk(8, 48000, 3, 24, 1, Some((24, 0))), &pcm(9000, 8, 3, 0, 9), false), "0xff"),
+        ("aiff8.aif", wavpack_container::testfiles::aiff(None, 8, 16, 48000, &wavpack_container::testfiles::pcm_aiff(9000, 8, 2, 0, 10, false), 0, &[], b""), "0xff"),
+        ("dsd_51.dff", wavpack_container::testfiles::dff(6, &[b"SLFT", b"SRGT", b"C   ", b"LFE ", b"LS  ", b"RS  "], 9000, b"DSD ", 11), "0x3f"),
+    ];
+    for (n, d, _) in &files {
+        std::fs::write(corpus.join(n), d).unwrap();
+    }
+    let tmp = base.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (report, summary) = (base.join("report.json"), base.join("summary.md"));
+    let out = Command::new(env!("CARGO_BIN_EXE_wvcrosscheck"))
+        .args(["--tmp", tmp.to_str().unwrap(), "--report", report.to_str().unwrap(), "--summary", summary.to_str().unwrap()])
+        .args(["--modes", "default,fast,high-x2", "--cli", "wavpack"])
+        .arg(&corpus)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "wvcrosscheck failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    let recs = records(&report);
+    for (n, _, mask) in &files {
+        let r = recs.iter().find(|r| r["path"].as_str().unwrap().ends_with(n)).unwrap_or_else(|| panic!("{n} not in the report"));
+        assert_eq!(r["status"], "ok", "{n}: {r}");
+        for m in r["modes"].as_array().unwrap() {
+            let c = &m["cli"];
+            assert_eq!(c["identical"], true, "{n} {}: {c}", m["mode"]);
+            assert_eq!(c["mask_match"], true, "{n}: {c}");
+            assert_eq!(c["channel_mask_rust"], *mask, "{n}: {c}");
+            if n.starts_with("ext0_") && *mask != "0x0" {
+                // the CLI without --channel-order writes mask 0
+                assert_eq!(c["channel_mask_cli_plain"], "0x0", "{n}: {c}");
+            }
+        }
+    }
+    let s = std::fs::read_to_string(&summary).unwrap();
+    assert!(s.contains("- byte-identical to wv(R): 33\n"), "{s}");
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "temp directory must be left empty");
+    let _ = std::fs::remove_dir_all(&base);
+}

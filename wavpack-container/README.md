@@ -11,8 +11,15 @@ command-line program does, and converts the audio bytes to WavPack samples and b
 
 header + audio + trailer is the original file, so a decoder that returns the wrapper and
 the samples rebuilds it bit for bit. `parse()` also gives what the encoder needs: sample
-format, channel mask (exactly as the CLI derives it), qmode, the libwavpack file format for
-`EncodeConfig::file_format`.
+format, channel mask (exactly as the CLI derives it, `Layout::channel_mask`), qmode, the
+libwavpack file format for `EncodeConfig::file_format`.
+
+Channel mask: `Layout::encode_config` uses `Layout::encode_channel_mask()`, which is the
+CLI's mask except for 3 to 18 channels with mask 0 (a `WAVE_FORMAT_EXTENSIBLE` header with
+`dwChannelMask` 0, DSDIFF without speaker names). Those get `default_channel_mask(n)` =
+`(1 << n) - 1`, as the CLI does for a header without the field, so that decoders such as
+FFmpeg (which refuse a multichannel WavPack stream with mask 0) can read the stream; it is
+byte-identical to what `wavpack --channel-order=FL,FR,FC,...` writes.
 
 | container | notes |
 |---|---|

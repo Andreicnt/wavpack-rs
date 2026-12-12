@@ -4,7 +4,62 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [1.0.0] - unreleased
+## [1.0.1] - 2026-12-12
+
+A fix for multichannel files whose header names no speakers. The codec (`wavpack-rs`) is
+unchanged; all crates move to 1.0.1 together.
+
+### Fixed
+
+wavpack-container:
+
+- `Layout::encode_config` no longer gives the encoder channel mask 0 for 3 to 18 channels.
+  A `WAVE_FORMAT_EXTENSIBLE` header with `dwChannelMask` 0 (WAV, BWF, RF64, BW64, Wave64)
+  or a DSDIFF file without speaker names used to make a stream with mask 0, which is valid
+  WavPack but which FFmpeg refuses ("Insufficient channel information"). Such files are now
+  encoded with the mask the `wavpack` CLI gives a header without the field, `(1 << n) - 1`
+  (6 channels 0x3F, 8 channels 0xFF): the stream is byte-identical to the one
+  `wavpack --channel-order=FL,FR,FC,...` (the first n speakers) writes. The stored header,
+  and so the file `wvunpack` restores, is unchanged. Above 18 channels the mask is left as
+  the CLI derives it.
+- Wave64: the `fmt ` chunk is read as `wave64.c` reads it (rounded up to 8 bytes, `cbSize`
+  ignored), so the channel mask, the extensible sub-format and the valid bits are the CLI's
+  for every `fmt ` chunk size.
+
+### Added
+
+wavpack-container:
+
+- `default_channel_mask(channels)`: the CLI's mask for a header that names no speakers
+  (mono 0x4, stereo 0x3, 3..=18 channels `(1 << n) - 1`, more 0x3FFFF).
+- `Layout::encode_channel_mask()`: the mask `encode_config` uses. `Layout::channel_mask`
+  is still exactly the mask the CLI derives from the header (documented per container).
+
+wavpack-oracle, wvcrosscheck (test tools):
+
+- `wavpack-oracle/tests/channel_mask_cli.rs`: multichannel WAV (non-extensible 1 to 24
+  channels, extensible with mask 0, with a real mask, with fewer or more speakers than
+  channels, more than 18 channels), RF64/BW64, Wave64, AIFF/AIFF-C, DSF and DSDIFF files are
+  encoded with wavpack-container's configuration and with the `wavpack` 5.8.1 program; the
+  `.wv` files must be byte-identical and decode to the same channel mask. A second test
+  decodes them with FFmpeg when it is installed (CI: Ubuntu's FFmpeg 6.1.1) and requires the
+  exact samples for every stream whose mask names its channels.
+- wvcrosscheck compares every mode with the `wavpack` program as well (`--cli PATH`; by
+  default `wavpack` on the PATH when it is 5.8.1; `--no-cli`): byte identity, and the
+  channel mask, a difference in which is FATAL. Until now it compared wavpack-rs only with
+  libwavpack given the same configuration, so a wrong configuration could not show.
+
+### Found in the CLI (5.8.1), kept for byte identity
+
+- An extensible header's `dwChannelMask` is used as it is. With fewer speakers than channels
+  (8 channels, mask 0x3F) the stream is valid and FFmpeg refuses it ("Channel mask does not
+  match"); with more speakers than channels (4 channels, mask 0x3F) neither libwavpack's
+  reader nor wavpack-rs reads the stream back ("not compatible with this version of WavPack
+  file"), so a verifying writer refuses it.
+- More than 18 channels without speakers named get mask 0x3FFFF (18 speakers), which FFmpeg
+  refuses as well.
+
+## [1.0.0] - 2026-12-06
 
 The first semver-stable release. All crates of the repository are version 1.0.0; the
 published ones (`wavpack-rs`, `wavpack-container`) declare a minimum supported Rust version

@@ -46,6 +46,11 @@ usage: wvcrosscheck [options] --tmp DIR --report FILE.json --summary FILE.md PAT
   --resume              keep the records already in --report (same path, size and mtime)
                         and check only the other files
   --all-decodes         also decode wv(C) when it is byte-identical to wv(R)
+  --cli PATH            the official wavpack 5.8.1 program; every mode is also encoded
+                        with it and its .wv compared with wv(R): bytes, and the channel
+                        mask (a different mask is FATAL). Default: `wavpack` on the PATH
+                        if it is version 5.8.1
+  --no-cli              no comparison with the wavpack program
   --version             print versions and exit
 ";
 
@@ -64,6 +69,8 @@ struct Opts {
     exclude: Vec<String>,
     resume: bool,
     all_decodes: bool,
+    /// None: look for `wavpack` on the PATH; Some(None): --no-cli
+    cli: Option<Option<PathBuf>>,
     paths: Vec<PathBuf>,
 }
 
@@ -89,6 +96,7 @@ fn parse_args() -> Opts {
         exclude: Vec::new(),
         resume: false,
         all_decodes: false,
+        cli: None,
         paths: Vec::new(),
     };
     let num = |v: Option<String>, name: &str| -> u64 { v.and_then(|s| s.parse().ok()).unwrap_or_else(|| die(&format!("{name} needs a number"))) };
@@ -117,6 +125,8 @@ fn parse_args() -> Opts {
             "--exclude-glob" => o.exclude.push(a.next().unwrap_or_else(|| die("--exclude-glob needs a pattern"))),
             "--resume" => o.resume = true,
             "--all-decodes" => o.all_decodes = true,
+            "--cli" => o.cli = Some(Some(a.next().unwrap_or_else(|| die("--cli needs a program")).into())),
+            "--no-cli" => o.cli = Some(None),
             "--version" => {
                 println!("wvcrosscheck {}", env!("CARGO_PKG_VERSION"));
                 for (k, v) in environment().as_object().unwrap() {
@@ -142,6 +152,22 @@ fn parse_args() -> Opts {
 }
 
 // ---------------------------------------------------------------- environment
+
+/// The `wavpack` program to compare with: `--cli PATH` (must be 5.8.1), none with
+/// `--no-cli`, else `wavpack` on the PATH when it is 5.8.1.
+fn find_cli(opt: &Option<Option<PathBuf>>) -> Option<PathBuf> {
+    let (p, required) = match opt {
+        Some(None) => return None,
+        Some(Some(p)) => (p.clone(), true),
+        None => (PathBuf::from("wavpack"), false),
+    };
+    let v = std::process::Command::new(&p).arg("--version").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    match v {
+        Some(v) if v.lines().any(|l| l.trim() == "wavpack 5.8.1") => Some(p),
+        _ if required => die(&format!("--cli {}: not the wavpack 5.8.1 program", p.display())),
+        _ => None,
+    }
+}
 
 fn cmd_out(cmd: &str, args: &[&str]) -> Option<String> {
     let o = std::process::Command::new(cmd).args(args).output().ok()?;
@@ -365,6 +391,12 @@ fn main() {
     }
     eprintln!("wvcrosscheck {}: libwavpack {}, x86-64 asm: {}", env!("CARGO_PKG_VERSION"), env["libwavpack"].as_str().unwrap(), env["libwavpack_x86_64_asm"].as_str().unwrap());
     eprintln!("  {}", env["simd"].as_str().unwrap());
+    let cli = find_cli(&o.cli);
+    env["wavpack_cli"] = json!(match &cli {
+        Some(p) => p.display().to_string(),
+        None => "none (no comparison with the wavpack program)".to_string(),
+    });
+    eprintln!("  wavpack CLI: {}", env["wavpack_cli"].as_str().unwrap());
 
     // ---- files
     let mut cands = Vec::new();
@@ -452,6 +484,7 @@ fn main() {
     let ctx = Arc::new(Ctx {
         tmp: o.tmp.clone(),
         all_decodes: o.all_decodes,
+        cli: cli.clone(),
         log2_portable: !ffi::lib_has_asm_log2buffer().unwrap_or_else(|e| die(&format!("libwavpack: {e}"))),
         stop: AtomicBool::new(false),
         reserved: AtomicU64::new(0),

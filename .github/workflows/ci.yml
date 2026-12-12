@@ -55,11 +55,22 @@ jobs:
           echo "WAVPACK_STATIC_LIB_DIR=$HOME/wavpack/lib" >> "$GITHUB_ENV"
           echo "WAVPACK_SRC=$RUNNER_TEMP/wavpack-src/wavpack-5.8.1" >> "$GITHUB_ENV"
 
+      # FFmpeg from the distribution (Ubuntu 24.04: 6.1.1) for the channel-mask acceptance
+      # test (wavpack-oracle/tests/channel_mask_cli.rs): FFmpeg must read every
+      # multichannel .wv whose mask names its channels. On macOS the test prints SKIPPED.
+      - name: FFmpeg
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null
+          ffmpeg -version | head -1
+
       - name: Scalar code paths
         if: matrix.simd == 'scalar'
         run: echo "WAVPACK_RS_NO_SIMD=1" >> "$GITHUB_ENV"
 
-      # The whole differential suite (incl. doctests, CLI interop, wvcrosscheck's
+      # The whole differential suite (incl. doctests, CLI interop, byte identity and channel
+      # masks against the wavpack program, the FFmpeg acceptance test, wvcrosscheck's
       # integration test over hand-made WAV/RF64/W64/DSF/DSDIFF files). The oracle and
       # wvcrosscheck detect at run time whether libwavpack is the x86-64 assembly build or
       # the portable C build (aarch64, Apple Silicon) and set wavpack-rs's log2_portable to

@@ -146,7 +146,21 @@ pub struct Layout {
     pub fmt: SampleFmt,
     /// Number of channels.
     pub channels: u32,
-    /// Channel mask, exactly as the wavpack CLI derives it.
+    /// Channel mask, exactly as the wavpack CLI derives it from the header (without
+    /// `--channel-order`):
+    ///
+    /// * WAV/BWF/RF64/BW64 (`riff.c`): the `dwChannelMask` of a `WAVE_FORMAT_EXTENSIBLE`
+    ///   header as it is (any popcount; **0 stays 0**), else (no such field: `fmt ` chunk
+    ///   under 40 bytes or `cbSize` < 6) [`default_channel_mask`];
+    /// * Wave64 (`wave64.c`): the same, the field counting as present whenever the `fmt `
+    ///   chunk is 40 bytes;
+    /// * AIFF/AIFF-C (`aiff.c`): always [`default_channel_mask`];
+    /// * DSF (`dsf.c`): from the channel type (0x4, 0x3, 0x7, 0x33, 0xf, 0x37, 0x3f);
+    /// * DSDIFF (`dsdiff.c`): the speakers named in `CHNL` (`SLFT`/`MLFT` 0x1, `SRGT`/`MRGT`
+    ///   0x2, `C` 0x4, `LFE` 0x8, `LS` 0x10, `RS` 0x20), 0 when none is.
+    ///
+    /// A stream with more than 2 channels and mask 0 is valid WavPack, but some decoders
+    /// (FFmpeg) refuse it; [`Layout::encode_channel_mask`] is the mask the encoder is given.
     pub channel_mask: u32,
     /// Valid bits per sample (32 for float, 8 for DSD); [`wavpack_rs::EncodeConfig::bits_per_sample`].
     pub bits_per_sample: u32,
@@ -205,9 +219,28 @@ impl Layout {
     pub fn has_adm(&self) -> bool {
         self.chunks.iter().any(|c| c.id == "axml" || c.id == "chna")
     }
+    /// The channel mask to encode with: [`Layout::channel_mask`], except that a mask of 0
+    /// with 3 to 18 channels (a `WAVE_FORMAT_EXTENSIBLE` header with `dwChannelMask` 0, a
+    /// DSDIFF file without speaker names) becomes [`default_channel_mask`], the mask the
+    /// CLI gives a header without the field. The stream is then the one
+    /// `wavpack --channel-order=FL,FR,FC,...` (the first n of the 18 Microsoft speakers)
+    /// writes, byte for byte, and it has the channel information decoders such as FFmpeg
+    /// require. The CLI without that option writes mask 0. Above 18 channels the CLI cannot
+    /// name every channel and the mask is left as it is.
+    ///
+    /// Only the stream's channel information changes; the stored header (and so the file
+    /// `wvunpack` restores) is the original's either way.
+    pub fn encode_channel_mask(&self) -> u32 {
+        if self.channel_mask == 0 && (3..=18).contains(&self.channels) {
+            default_channel_mask(self.channels)
+        } else {
+            self.channel_mask
+        }
+    }
     /// The encoder configuration for this audio, as the wavpack CLI sets it up: channels,
-    /// bits and bytes per sample, float, the WavPack rate, channel mask, qmode and file
-    /// format; everything else at [`wavpack_rs::EncodeConfig::new`]'s defaults. The wrapper
+    /// bits and bytes per sample, float, the WavPack rate, channel mask
+    /// ([`Layout::encode_channel_mask`]), qmode and file format; everything else at
+    /// [`wavpack_rs::EncodeConfig::new`]'s defaults. The wrapper
     /// header and trailer (the file's bytes before and after the audio) are left to the
     /// caller.
     ///
@@ -230,7 +263,7 @@ impl Layout {
             self.wavpack_sample_rate,
             mode,
         );
-        cfg.channel_mask = Some(self.channel_mask);
+        cfg.channel_mask = Some(self.encode_channel_mask());
         cfg.qmode = self.qmode;
         cfg.file_format = self.kind.file_format();
         cfg
@@ -302,6 +335,31 @@ pub fn sniff(head: &[u8]) -> Option<Kind> {
     None
 }
 
+/// The channel mask the wavpack CLI gives `channels` channels when the header names no
+/// speakers (`riff.c`, `wave64.c`, `aiff.c`, and raw PCM in `wavpack.c`): mono 0x4,
+/// stereo 0x3, 3 to 18 channels the first n speakers (`(1 << n) - 1`: 6 channels 0x3F,
+/// 8 channels 0xFF), more than 18 channels 0x3FFFF (all 18 Microsoft speakers; the rest
+/// are unassigned).
+///
+/// ```
+/// use wavpack_container::default_channel_mask;
+/// assert_eq!(default_channel_mask(1), 0x4);
+/// assert_eq!(default_channel_mask(2), 0x3);
+/// assert_eq!(default_channel_mask(6), 0x3f);
+/// assert_eq!(default_channel_mask(8), 0xff);
+/// assert_eq!(default_channel_mask(18), 0x3ffff);
+/// assert_eq!(default_channel_mask(24), 0x3ffff);
+/// ```
+pub fn default_channel_mask(channels: u32) -> u32 {
+    if channels <= 2 {
+        0x5 - channels
+    } else if channels <= 18 {
+        (1u32 << channels) - 1
+    } else {
+        0x3ffff
+    }
+}
+
 fn le16(b: &[u8], o: usize) -> u32 {
     u16::from_le_bytes([b[o], b[o + 1]]) as u32
 }
@@ -345,7 +403,9 @@ struct WaveFmt {
     mask: u32,
 }
 
-fn parse_fmt(b: &[u8]) -> Result<WaveFmt, String> {
+/// The `fmt ` chunk (`b`: its payload; Wave64: rounded up to 8 bytes, as `wave64.c` reads
+/// it). RIFF/RF64/BW64 follow `riff.c`, Wave64 `wave64.c`, which ignores `cbSize`.
+fn parse_fmt(b: &[u8], w64: bool) -> Result<WaveFmt, String> {
     if b.len() < 16 {
         return Err(format!("fmt chunk too small ({} bytes)", b.len()));
     }
@@ -355,12 +415,13 @@ fn parse_fmt(b: &[u8]) -> Result<WaveFmt, String> {
     let block_align = le16(b, 12);
     let bits_per_sample = le16(b, 14);
     let cb = if b.len() >= 18 { le16(b, 16) } else { 0 };
-    if b.len() >= 18 && cb as usize > b.len() - 18 {
+    if !w64 && b.len() >= 18 && cb as usize > b.len() - 18 {
         return Err("fmt chunk: cbSize larger than the chunk".into());
     }
-    let ext = b.len() == 40 && tag == 0xfffe && cb >= 8;
+    let full = b.len() == 40;
+    let ext = full && tag == 0xfffe && (w64 || cb >= 8);
     let format = if ext { le16(b, 24) } else { tag };
-    let valid = if b.len() == 40 && cb >= 2 && le16(b, 18) != 0 { le16(b, 18) } else { bits_per_sample };
+    let valid = if full && (w64 || cb >= 2) && le16(b, 18) != 0 { le16(b, 18) } else { bits_per_sample };
     let codec = match (tag, format) {
         (0xfffe, 1) => "EXTENSIBLE/PCM".to_string(),
         (0xfffe, 3) => "EXTENSIBLE/IEEE float".to_string(),
@@ -389,18 +450,10 @@ fn parse_fmt(b: &[u8]) -> Result<WaveFmt, String> {
     if format == 3 && bytes != 4 {
         return unsupported("float samples not in 4 bytes".into());
     }
-    // channel mask exactly as the CLI sets it
-    let mask = if b.len() < 40 || cb < 6 {
-        if channels <= 2 {
-            0x5 - channels
-        } else if channels <= 18 {
-            (1u32 << channels) - 1
-        } else {
-            0x3ffff
-        }
-    } else {
-        le32(b, 20)
-    };
+    // channel mask exactly as the CLI sets it: the default for the channel count when the
+    // header has no dwChannelMask field (riff.c: fmt chunk < 40 bytes or cbSize < 6;
+    // wave64.c: fmt chunk < 40 bytes), else the field as it is, 0 included
+    let mask = if b.len() < 40 || (!w64 && cb < 6) { default_channel_mask(channels) } else { le32(b, 20) };
     let fmt = if format == 3 { SampleFmt::Float32 { big_endian: false } } else { SampleFmt::Pcm { bytes, big_endian: false, signed_bytes: false } };
     Ok(WaveFmt { tag, codec, channels, rate, block_align, bits: if format == 3 { 32 } else { valid }, fmt, mask })
 }
@@ -546,7 +599,7 @@ fn parse_riff(f: &File, len: u64, kind: Kind, chunks: &mut Vec<Chunk>) -> Result
                     return Err("fmt chunk truncated".into());
                 }
                 let d = read_vec(f, pos + 8, size as usize).map_err(|e| e.to_string())?;
-                wf = Some(parse_fmt(&d)?);
+                wf = Some(parse_fmt(&d, false)?);
             }
             b"data" => {
                 chunks.push(Chunk { id, offset: pos, size });
@@ -598,7 +651,12 @@ fn parse_w64(f: &File, len: u64, chunks: &mut Vec<Chunk>) -> Result<Layout, Stri
             if wf.is_some() {
                 return Err("two fmt chunks".into());
             }
-            wf = Some(parse_fmt(&read_vec(f, pos + 24, n as usize).map_err(|e| e.to_string())?)?);
+            // wave64.c reads the chunk rounded up to 8 bytes (16..=40 stays within 40)
+            let r = n.div_ceil(8) * 8;
+            if pos + 24 + r > len {
+                return Err(format!("Wave64: fmt chunk of {n} bytes"));
+            }
+            wf = Some(parse_fmt(&read_vec(f, pos + 24, r as usize).map_err(|e| e.to_string())?, true)?);
         } else if h[..16] == W64_DATA {
             chunks.push(Chunk { id, offset: pos, size: size - 24 });
             let Some(wf) = wf else {
@@ -903,13 +961,8 @@ fn parse_aiff(f: &File, len: u64, kind: Kind, chunks: &mut Vec<Chunk>) -> Result
                     qmode |= wavpack_rs::qmode::SIGNED_BYTES;
                 }
                 let n = c.channels;
-                let channel_mask = if n <= 2 {
-                    0x5 - n
-                } else if n <= 18 {
-                    (1u32 << n) - 1
-                } else {
-                    0x3ffff
-                };
+                // aiff.c: always the default for the channel count
+                let channel_mask = default_channel_mask(n);
                 let fmt = if c.float { SampleFmt::Float32 { big_endian: true } } else { SampleFmt::Pcm { bytes, big_endian: c.big_endian, signed_bytes: true } };
                 return Ok(Layout {
                     kind,

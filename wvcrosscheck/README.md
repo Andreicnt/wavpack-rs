@@ -11,7 +11,10 @@ For every audio file under the given paths and every requested mode it
 2. encodes it with wavpack-rs (`StreamEncoder`) into `.wv(R)` and with libwavpack (same
    configuration: block size, flags, channel mask, file format and extension, header and
    trailer stored as wrapper metadata) into `.wv(C)`;
-3. compares `.wv(R)` and `.wv(C)` block by block;
+3. compares `.wv(R)` and `.wv(C)` block by block, and, with the official `wavpack` program
+   (`--cli`, by default `wavpack` on the PATH if it is version 5.8.1), compares `.wv(R)`
+   with the `.wv` the program writes for the same file and mode: the bytes and the channel
+   mask (see *The wavpack program* below);
 4. decodes `.wv(R)` with wavpack-rs and with libwavpack, and `.wv(C)` with both, and
    rebuilds the whole file from each (wrapper header from the stream + decoded audio +
    wrapper trailer from the stream). Each rebuilt file must have the original's SHA-256.
@@ -139,7 +142,8 @@ On macOS, a binary copied from elsewhere may need `xattr -d com.apple.quarantine
 wvcrosscheck [--modes default,high] [--extra-sample N] [--threads N] [--nice]
              --tmp DIR --report FILE.json --summary FILE.md
              [--max-files N] [--max-gb N] [--sample-per-dir N]
-             [--include-glob G] [--exclude-glob G] [--resume] [--all-decodes] PATH...
+             [--include-glob G] [--exclude-glob G] [--resume] [--all-decodes]
+             [--cli PATH | --no-cli] PATH...
 ```
 
 | option | meaning |
@@ -156,9 +160,12 @@ wvcrosscheck [--modes default,high] [--extra-sample N] [--threads N] [--nice]
 | `--include-glob G`, `--exclude-glob G` | filter paths (`*` and `?` within a path component, `**` across; a pattern without `/` matches the file name). Repeatable. |
 | `--resume` | keep the records already in `--report` whose path, size and mtime still match, and check only the other files. Stop a long run with Ctrl-C (files in progress are abandoned, not recorded) and continue it later with the same command plus `--resume`. A second Ctrl-C quits at once. |
 | `--all-decodes` | also decode `.wv(C)` when it is byte-identical to `.wv(R)` (by default those two decodes are skipped as they would decode the very same bytes) |
+| `--cli PATH` | the official `wavpack` 5.8.1 program to compare with (see *The wavpack program*); by default `wavpack` on the PATH when it is 5.8.1. Its `.wv` goes to `--tmp` for the time of the comparison (free space: 3 x the file size). |
+| `--no-cli` | no comparison with the `wavpack` program |
 
 Symbolic links are never followed. Progress (files, GB, FATAL count, ETA) goes to stderr
-every 5 seconds. Exit status: 0 = no FATAL, 1 = FATAL found, 130 = interrupted, 2 = usage.
+every 5 seconds. Exit status: 0 = no FATAL, 1 = FATAL found (including a channel mask that
+differs from the `wavpack` program's), 130 = interrupted, 2 = usage.
 
 ### Examples
 
@@ -217,6 +224,26 @@ Speeds count the time spent inside the codec calls only (MB/s of PCM). The libwa
 decoder reads the temporary `.wv` through its reader callbacks, so its time includes those
 (page-cached) reads.
 
+## The wavpack program
+
+The comparison with libwavpack uses wavpack-rs's own encoder configuration on both sides,
+so it cannot show a configuration that differs from the CLI's (the channel mask, for
+instance). With `--cli`, every mode is also encoded by the `wavpack` program itself:
+
+    wavpack -q -y [-f | -h | -hh] [-xN] [--channel-order=FL,FR,...] FILE -o TMP.wv
+
+`--channel-order` (the first n of the 18 speakers) is given when wavpack-container fills in
+a mask the header does not give (3 to 18 channels, extensible header with `dwChannelMask`
+0, DSDIFF without speaker names; see wavpack-container's `Layout::encode_channel_mask`);
+then the program is also run without it, and the mask it writes must be
+`Layout::channel_mask`. The record of each mode has a `cli` object: `args`, `identical`,
+`first_diff_block`, `channel_mask_rust`, `channel_mask_cli` (`channel_mask_cli_plain`),
+`mask_match`, or `refused` with the program's message. **A different channel mask is
+FATAL.** Different bytes with the same mask are reported, not fatal: they are expected
+where the container is split differently on purpose (next section). The CLI refuses some
+files the crate takes (header chunks above 4 MB, more than 16 MB of non-audio data, plain
+RIFF above 4 GB, a file without an extension, a truncated file): `refused`, not fatal.
+
 ## How the file is stored (and how this differs from the wavpack CLI)
 
 Like the CLI: the header and the trailer are stored as `ID_RIFF_HEADER` /
@@ -231,6 +258,8 @@ that every byte of any file comes back:
 * bytes of a partial last frame, and audio beyond a declared data size, are trailer;
 * DSF: the zero padding of the last 4096-byte block is coded as audio (the CLI drops it and
   `wvunpack` regenerates zeros);
+* a channel mask of 0 for 3 to 18 channels is encoded as `(1 << n) - 1`, as
+  `wavpack --channel-order=FL,FR,...` would (see *The wavpack program*);
 * `WAVE_FORMAT_EXTENSIBLE` with fewer valid bits whose unused low bits are *not* zero: coded
   with all container bits (the CLI would lose those bits); noted as `valid_bits_padding`;
 * no limit on header chunk sizes (the CLI rejects chunks above 4 MB and files with more than

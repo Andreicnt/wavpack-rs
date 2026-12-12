@@ -70,6 +70,9 @@ pub struct Ctx {
     /// is then run with `EncodeConfig::log2_portable`, so the streams must still be
     /// byte-identical
     pub log2_portable: bool,
+    /// The official `wavpack` program (5.8.1): every mode is also encoded with it and its
+    /// `.wv` compared with wv(R) (bytes and channel mask)
+    pub cli: Option<PathBuf>,
     pub stop: AtomicBool,
     /// temp space promised to files in progress
     pub reserved: AtomicU64,
@@ -218,8 +221,9 @@ fn run_modes(ctx: &Ctx, path: &Path, f: &File, l: &Layout, modes: &[ModeSpec], r
     let mut header = io::read_vec(f, 0, l.audio_off as usize).map_err(|e| format!("read header: {e}"))?;
     let mut trailer = io::read_vec(f, l.trailer_off(), l.trailer_len() as usize).map_err(|e| format!("read trailer: {e}"))?;
 
-    // temp space: both streams of one mode at a time (never larger than ~ the file)
-    let need = 2 * l.file_len + (64 << 20);
+    // temp space: both streams of one mode at a time (never larger than ~ the file), plus
+    // the CLI's
+    let need = if ctx.cli.is_some() { 3 } else { 2 } * l.file_len + (64 << 20);
     let free = io::free_space(&ctx.tmp).map_err(|e| format!("--tmp: {e}"))?;
     let before = ctx.reserved.fetch_add(need, Ordering::SeqCst);
     let _res = Reservation(&ctx.reserved, need);
@@ -240,7 +244,7 @@ fn run_modes(ctx: &Ctx, path: &Path, f: &File, l: &Layout, modes: &[ModeSpec], r
             let mut cfg = encode_config(l, m, &ext, full_bits, ctx.log2_portable);
             cfg.wrapper_header = Some(std::mem::take(&mut header));
             cfg.wrapper_trailer = (!trailer.is_empty()).then(|| std::mem::take(&mut trailer));
-            let r = run_mode(ctx, f, l, m, &cfg, full_bits, &mut orig, unit);
+            let r = run_mode(ctx, path, f, l, m, &cfg, full_bits, &mut orig, unit);
             header = cfg.wrapper_header.take().unwrap_or_default();
             trailer = cfg.wrapper_trailer.take().unwrap_or_default();
             match r? {
@@ -293,7 +297,7 @@ fn step_frames(l: &Layout) -> u64 {
 /// One mode of one file. `cfg` comes from [`encode_config`] (with `full_bits`) plus the
 /// file's wrapper header and trailer.
 #[allow(clippy::too_many_arguments)]
-fn run_mode(ctx: &Ctx, f: &File, l: &Layout, m: &ModeSpec, cfg: &EncodeConfig, full_bits: bool, orig: &mut Option<(String, Vec<u64>)>, unit: u64) -> Result<ModeRun, String> {
+fn run_mode(ctx: &Ctx, path: &Path, f: &File, l: &Layout, m: &ModeSpec, cfg: &EncodeConfig, full_bits: bool, orig: &mut Option<(String, Vec<u64>)>, unit: u64) -> Result<ModeRun, String> {
     let header = cfg.wrapper_header.as_deref().unwrap_or_default();
     let trailer = cfg.wrapper_trailer.as_deref().unwrap_or_default();
     let nch = l.channels as usize;
@@ -406,6 +410,19 @@ fn run_mode(ctx: &Ctx, f: &File, l: &Layout, m: &ModeSpec, cfg: &EncodeConfig, f
             }),
         );
     }
+    // ---- the official CLI on the same file: same bytes, same channel mask
+    let mut cli_fatal = false;
+    if let Some(cli) = &ctx.cli {
+        interrupted(ctx)?;
+        let v = if full_bits {
+            json!({"skipped": "valid bits declared but the low bits are not zero: the CLI would code fewer bits"})
+        } else {
+            let v = cli_compare(ctx, cli, path, l, m, &wv_r, r_bytes)?;
+            cli_fatal = v["mask_match"] == json!(false);
+            v
+        };
+        mr.insert("cli".into(), v);
+    }
     let audio_mb = l.audio_len as f64 / 1e6;
     mr.insert(
         "encode".into(),
@@ -490,9 +507,124 @@ fn run_mode(ctx: &Ctx, f: &File, l: &Layout, m: &ModeSpec, cfg: &EncodeConfig, f
     }
     mr.insert("decodes".into(), Value::Array(decodes));
     mr.insert("leading_metadata_blocks".into(), json!(cmp.leading_meta));
-    mr.insert("fatal".into(), json!(fatal));
+    mr.insert("fatal".into(), json!(fatal || cli_fatal));
     mr.insert("limit".into(), json!(limit));
     Ok(ModeRun::Done(Value::Object(mr)))
+}
+
+/// The `wavpack` command-line options (besides `-q -y`) for a mode and a layout: the mode, `-xN`, and
+/// `--channel-order` with the first n speakers when [`Layout::encode_channel_mask`] fills
+/// in a mask the header does not give (what wavpack-container's configuration amounts to).
+pub fn cli_args(l: &Layout, m: &ModeSpec) -> Vec<String> {
+    const SPEAKERS: [&str; 18] = ["FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR", "TC", "TFL", "TFC", "TFR", "TBL", "TBC", "TBR"];
+    let mut a = Vec::new();
+    match m.mode {
+        Mode::Fast => a.push("-f".into()),
+        Mode::Default => {}
+        Mode::High => a.push("-h".into()),
+        Mode::VeryHigh => a.push("-hh".into()),
+    }
+    if m.extra > 0 {
+        a.push(format!("-x{}", m.extra));
+    }
+    if l.encode_channel_mask() != l.channel_mask && (l.channels as usize) <= SPEAKERS.len() {
+        a.push(format!("--channel-order={}", SPEAKERS[..l.channels as usize].join(",")));
+    }
+    a
+}
+
+/// The channel mask a decoder sees in a stream (wavpack-rs's decoder, up to the first
+/// audio block).
+fn stream_channel_mask(f: &File, len: u64) -> Result<u32, String> {
+    let mut dec = StreamDecoder::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut out = Vec::new();
+    let mut pos = 0u64;
+    while pos < len {
+        let n = io::read_at_full(f, &mut buf[..(len - pos).min(1 << 20) as usize], pos).map_err(err)?;
+        if n == 0 {
+            break;
+        }
+        pos += n as u64;
+        dec.write(&buf[..n], &mut out).map_err(|e| format!("wavpack-rs decoder: {e}"))?;
+        out.clear();
+        if let Some(i) = dec.info() {
+            return Ok(i.channel_mask);
+        }
+    }
+    dec.finish().map(|i| i.channel_mask).map_err(|e| format!("wavpack-rs decoder: {e}"))
+}
+
+/// Removes a file when dropped.
+struct TempPath(PathBuf);
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The CLI's `.wv` (removed when dropped).
+struct CliOut {
+    _path: TempPath,
+    file: File,
+    len: u64,
+    secs: f64,
+}
+
+/// Run the CLI on `path` into a temp file: Ok(Err(message)) if it refuses the file.
+fn run_cli(ctx: &Ctx, cli: &Path, path: &Path, args: &[String]) -> Result<Result<CliOut, String>, String> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let out = TempPath(ctx.tmp.join(format!("wvcrosscheck-cli-{}-{}.wv", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))));
+    let t = Instant::now();
+    let o = std::process::Command::new(cli).args(["-q", "-y"]).args(args).arg(path).arg("-o").arg(&out.0).stdin(std::process::Stdio::null()).output().map_err(|e| format!("{}: {e}", cli.display()))?;
+    let secs = t.elapsed().as_secs_f64();
+    if !o.status.success() {
+        return Ok(Err(String::from_utf8_lossy(&o.stderr).split(['\r', '\n']).map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" / ")));
+    }
+    let c = File::open(&out.0).map_err(|e| format!("CLI output: {e}"))?;
+    let len = c.metadata().map_err(err)?.len();
+    Ok(Ok(CliOut { _path: out, file: c, len, secs }))
+}
+
+/// Encode `path` with the official CLI ([`cli_args`]) and compare its `.wv` with wv(R):
+/// bytes (block by block) and the decoded channel mask. A mask that differs is FATAL; a
+/// stream that differs is reported (the container's deliberate differences from the CLI,
+/// such as the data chunk's pad byte or DSF block padding, make some streams differ).
+/// When `--channel-order` is given, the CLI is also run without it, and its mask must be
+/// [`Layout::channel_mask`] (the parser derives the header's mask as the CLI does).
+fn cli_compare(ctx: &Ctx, cli: &Path, path: &Path, l: &Layout, m: &ModeSpec, wv_r: &File, r_bytes: u64) -> Result<Value, String> {
+    let args = cli_args(l, m);
+    let out = match run_cli(ctx, cli, path, &args)? {
+        Ok(x) => x,
+        Err(msg) => return Ok(json!({"args": args, "refused": msg})),
+    };
+    let (c, c_len, secs) = (&out.file, out.len, out.secs);
+    let cmp = compare_streams(wv_r, r_bytes, c, c_len).map_err(|e| format!("compare with the CLI: {e}"))?;
+    let (mr, mc) = (stream_channel_mask(wv_r, r_bytes)?, stream_channel_mask(c, c_len)?);
+    let mut v = json!({
+        "args": args,
+        "identical": cmp.first_diff.is_none(),
+        "wv_cli_bytes": c_len,
+        "channel_mask_rust": format!("0x{mr:x}"),
+        "channel_mask_cli": format!("0x{mc:x}"),
+        "mask_match": mr == mc,
+        "secs": round3(secs),
+    });
+    if let Some(d) = &cmp.first_diff {
+        v["first_diff_block"] = json!(d.block);
+        v["first_diff_offset"] = json!(d.offset);
+    }
+    if args.iter().any(|a| a.starts_with("--channel-order")) {
+        let plain: Vec<String> = args.iter().filter(|a| !a.starts_with("--channel-order")).cloned().collect();
+        if let Ok(p) = run_cli(ctx, cli, path, &plain)? {
+            let mp = stream_channel_mask(&p.file, p.len)?;
+            v["channel_mask_cli_plain"] = json!(format!("0x{mp:x}"));
+            if mp != l.channel_mask {
+                v["mask_match"] = json!(false);
+            }
+        }
+    }
+    Ok(v)
 }
 
 fn limit_text(dec: &str, leading: u32, header: u64) -> String {

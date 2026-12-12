@@ -57,4 +57,4 @@ pub mod samples;
 #[cfg(feature = "testfiles")]
 pub mod testfiles;
 
-pub use container::{head, parse, sniff, wvunpack_chunk_alignment, Chunk, Kind, Layout, Parsed, SampleFmt};
+pub use container::{default_channel_mask, head, parse, sniff, wvunpack_chunk_alignment, Chunk, Kind, Layout, Parsed, SampleFmt};

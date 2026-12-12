@@ -13,7 +13,7 @@ keywords = ["wavpack", "wav", "aiff", "dsd", "audio"]
 categories = ["multimedia::audio", "parser-implementations"]
 
 [dependencies]
-wavpack-rs = { path = "../wavpack-rs", version = "1.0.0" }
+wavpack-rs = { path = "../wavpack-rs", version = "1.0.1" }
 libc = "0.2"
 
 [features]

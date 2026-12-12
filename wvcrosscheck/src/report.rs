@@ -159,6 +159,8 @@ pub fn summary(env: &Value, recs: &[Value], run_note: &str) -> String {
     let mut errors = Vec::new();
     let mut limits = Vec::new();
     let mut wv_skipped = 0u64;
+    // the wavpack CLI: identical streams, differing ones, refused files
+    let (mut cli_same, mut cli_diff, mut cli_refused) = (0u64, Vec::new(), Vec::new());
     let mut ratio: BTreeMap<String, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
     let mut speed: BTreeMap<String, [Vec<f64>; 4]> = BTreeMap::new();
     let mut slow: Vec<(f64, String, u64)> = Vec::new();
@@ -225,6 +227,25 @@ pub fn summary(env: &Value, recs: &[Value], run_note: &str) -> String {
                     }
                 }
             }
+            if let Some(c) = m.get("cli") {
+                let args = c["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                if let Some(why) = c["refused"].as_str() {
+                    cli_refused.push(format!("{} | {} | {}", cell(&path), mode, cell(why)));
+                } else if c["mask_match"] == false {
+                    fatal.push(format!(
+                        "{} | {} | wv(R) vs wavpack {} | - | channel mask {} (CLI {})",
+                        cell(&path),
+                        mode,
+                        cell(&args),
+                        c["channel_mask_rust"].as_str().unwrap_or("?"),
+                        c["channel_mask_cli"].as_str().unwrap_or("?")
+                    ));
+                } else if c["identical"] == true {
+                    cli_same += 1;
+                } else if c["identical"] == false {
+                    cli_diff.push(format!("{} | {} | {} | {}", cell(&path), mode, cell(&args), c["first_diff_block"]));
+                }
+            }
             if let Some(sd) = m.get("stream_diff") {
                 let what = format!(
                     "{} | {} | {} | {} | {}",
@@ -256,6 +277,25 @@ pub fn summary(env: &Value, recs: &[Value], run_note: &str) -> String {
         wv_skipped
     ));
     table(&mut o, "status", &by_status);
+
+    o.push_str(&format!(
+        "\n## The wavpack program\n\nEach mode also encoded with the official `wavpack` (`--cli`; {}). A different channel mask is FATAL (listed above).\n\n- byte-identical to wv(R): {cli_same}\n- different bytes, same channel mask: {}\n- refused by the CLI: {}\n",
+        env["wavpack_cli"].as_str().unwrap_or("not recorded"),
+        cli_diff.len(),
+        cli_refused.len()
+    ));
+    if !cli_diff.is_empty() {
+        o.push_str("\nDifferent bytes are expected only where wavpack-container deliberately splits a file otherwise than the CLI (the data chunk's pad byte, a partial last frame, DSF block padding, chunks after the audio).\n\n| file | mode | options | first differing block |\n|---|---|---|---:|\n");
+        for x in &cli_diff {
+            o.push_str(&format!("| {x} |\n"));
+        }
+    }
+    if !cli_refused.is_empty() {
+        o.push_str("\n| file | mode | refused |\n|---|---|---|\n");
+        for x in &cli_refused {
+            o.push_str(&format!("| {x} |\n"));
+        }
+    }
 
     o.push_str("\n## FATAL mismatches\n\nA rebuilt file (header + decoded audio + trailer) whose SHA-256 differs from the original.\n\n");
     if fatal.is_empty() {
