@@ -243,15 +243,19 @@ impl CEncoder {
             if cfg.file_format != 0 || ext.is_some() {
                 WavpackSetFileInformation(wpc, ext.as_ref().map(|e| e.as_ptr()).unwrap_or(std::ptr::null()), cfg.file_format);
             }
+            // The header goes in after the configuration, or before it as the CLI does
+            // (`EncodeConfig::wrapper_before_config`: metadata blocks written before the
+            // configuration, for a header above 1 MB, carry stream version 0x407 and an
+            // unknown length).
+            let mut h = cfg.wrapper_header.clone().unwrap_or_default();
+            // (a zero-length wrapper also stops libwavpack from making up a RIFF header)
+            if cfg.wrapper_before_config && WavpackAddWrapper(wpc, h.as_mut_ptr() as *mut c_void, h.len() as u32) == 0 {
+                return fail(wpc, "WavpackAddWrapper");
+            }
             if WavpackSetConfiguration64(wpc, &mut config, total_frames as i64, std::ptr::null()) == 0 {
                 return fail(wpc, "WavpackSetConfiguration64");
             }
-            // The header goes in after the configuration (the CLI adds it before; the only
-            // difference is that metadata blocks written before the configuration, for a
-            // header above 1 MB, carry stream version 0x407 and an unknown length).
-            let mut h = cfg.wrapper_header.clone().unwrap_or_default();
-            // (a zero-length wrapper also stops libwavpack from making up a RIFF header)
-            if WavpackAddWrapper(wpc, h.as_mut_ptr() as *mut c_void, h.len() as u32) == 0 {
+            if !cfg.wrapper_before_config && WavpackAddWrapper(wpc, h.as_mut_ptr() as *mut c_void, h.len() as u32) == 0 {
                 return fail(wpc, "WavpackAddWrapper");
             }
             if WavpackPackInit(wpc) == 0 {

@@ -239,7 +239,8 @@ impl Layout {
     }
     /// The encoder configuration for this audio, as the wavpack CLI sets it up: channels,
     /// bits and bytes per sample, float, the WavPack rate, channel mask
-    /// ([`Layout::encode_channel_mask`]), qmode and file format; everything else at
+    /// ([`Layout::encode_channel_mask`]), qmode, file format and the CLI's order of header
+    /// and configuration ([`wavpack_rs::EncodeConfig::wrapper_before_config`]); everything else at
     /// [`wavpack_rs::EncodeConfig::new`]'s defaults. The wrapper
     /// header and trailer (the file's bytes before and after the audio) are left to the
     /// caller.
@@ -266,6 +267,7 @@ impl Layout {
         cfg.channel_mask = Some(self.encode_channel_mask());
         cfg.qmode = self.qmode;
         cfg.file_format = self.kind.file_format();
+        cfg.wrapper_before_config = true;
         cfg
     }
     /// Duration in seconds.

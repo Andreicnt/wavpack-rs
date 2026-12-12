@@ -512,7 +512,7 @@ fn run_mode(ctx: &Ctx, path: &Path, f: &File, l: &Layout, m: &ModeSpec, cfg: &En
     Ok(ModeRun::Done(Value::Object(mr)))
 }
 
-/// The `wavpack` command-line options (besides `-q -y`) for a mode and a layout: the mode, `-xN`, and
+/// The `wavpack` command-line options (besides `-q -y --no-threads`) for a mode and a layout: the mode, `-xN`, and
 /// `--channel-order` with the first n speakers when [`Layout::encode_channel_mask`] fills
 /// in a mask the header does not give (what wavpack-container's configuration amounts to).
 pub fn cli_args(l: &Layout, m: &ModeSpec) -> Vec<String> {
@@ -576,7 +576,7 @@ fn run_cli(ctx: &Ctx, cli: &Path, path: &Path, args: &[String]) -> Result<Result
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let out = TempPath(ctx.tmp.join(format!("wvcrosscheck-cli-{}-{}.wv", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))));
     let t = Instant::now();
-    let o = std::process::Command::new(cli).args(["-q", "-y"]).args(args).arg(path).arg("-o").arg(&out.0).stdin(std::process::Stdio::null()).output().map_err(|e| format!("{}: {e}", cli.display()))?;
+    let o = std::process::Command::new(cli).args(["-q", "-y", "--no-threads"]).args(args).arg(path).arg("-o").arg(&out.0).stdin(std::process::Stdio::null()).output().map_err(|e| format!("{}: {e}", cli.display()))?;
     let secs = t.elapsed().as_secs_f64();
     if !o.status.success() {
         return Ok(Err(String::from_utf8_lossy(&o.stderr).split(['\r', '\n']).map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" / ")));

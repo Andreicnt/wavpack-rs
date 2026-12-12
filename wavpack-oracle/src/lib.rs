@@ -363,12 +363,7 @@ pub fn oracle_encode(samples: &[i32], cfg: &EncodeConfig) -> Result<(Vec<u8>, Ve
             let ext = cfg.file_extension.as_ref().map(|e| std::ffi::CString::new(e.as_str()).expect("extension without NUL"));
             WavpackSetFileInformation(wpc, ext.as_ref().map(|e| e.as_ptr()).unwrap_or(std::ptr::null()), cfg.file_format);
         }
-        if WavpackSetConfiguration64(wpc, &mut config, total, chan_ids.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null())) == 0 {
-            let m = CStr::from_ptr(WavpackGetErrorMessage(wpc)).to_string_lossy().into_owned();
-            WavpackCloseFile(wpc);
-            return Err(m);
-        }
-        match &cfg.wrapper_header {
+        let add_header = |wpc: *mut WavpackContext| match &cfg.wrapper_header {
             Some(h) if !h.is_empty() => {
                 let mut h = h.clone();
                 WavpackAddWrapper(wpc, h.as_mut_ptr() as *mut c_void, h.len() as u32);
@@ -378,6 +373,18 @@ pub fn oracle_encode(samples: &[i32], cfg: &EncodeConfig) -> Result<(Vec<u8>, Ve
                 let mut dummy = [0u8; 1];
                 WavpackAddWrapper(wpc, dummy.as_mut_ptr() as *mut c_void, 0);
             }
+        };
+        // before the configuration, as the CLI does (EncodeConfig::wrapper_before_config)
+        if cfg.wrapper_before_config {
+            add_header(wpc);
+        }
+        if WavpackSetConfiguration64(wpc, &mut config, total, chan_ids.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null())) == 0 {
+            let m = CStr::from_ptr(WavpackGetErrorMessage(wpc)).to_string_lossy().into_owned();
+            WavpackCloseFile(wpc);
+            return Err(m);
+        }
+        if !cfg.wrapper_before_config {
+            add_header(wpc);
         }
         if WavpackPackInit(wpc) == 0 {
             WavpackCloseFile(wpc);

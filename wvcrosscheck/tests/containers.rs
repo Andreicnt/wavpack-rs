@@ -209,3 +209,99 @@ fn channel_masks_match_the_cli() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "temp directory must be left empty");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `WAVPACK_TEST_MANY_CHANNELS=1` (slow, about 1 GB of temporary files): wav files of 1 to
+/// 4096 channels (1..=20, 24, 32, 48, 64, 128, 255, 256, 257, 512, 1024, 2048, 4095, 4096)
+/// and ADM BW64 files (axml + chna + dbmd, 2 to 4096 channels; axml of 2 MB, 15 MB and
+/// above 16 MB before the audio) through wvcrosscheck: wv(R) byte-identical to libwavpack's
+/// stream, every rebuild exact (or, for a header above libwavpack's 16 MiB, a `limit`
+/// for both readers at their default of 17 leading metadata blocks), and the CLI's stream and mask wherever the
+/// `wavpack` program takes the file (up to 256 channels, header chunks up to 4 MB).
+#[test]
+fn many_channels_vs_libwavpack() {
+    if std::env::var_os("WAVPACK_TEST_MANY_CHANNELS").is_none_or(|v| v == "0") {
+        println!("SKIPPED: set WAVPACK_TEST_MANY_CHANNELS=1 to run");
+        return;
+    }
+    let base = std::env::var_os("WAVPACK_TEST_TMPDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR"))).join("wvx-many");
+    let _ = std::fs::remove_dir_all(&base);
+    let corpus = base.join("corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    let wav64 = |form: &[u8; 4], fmt: &[u8], data: &[u8], extra: &[(&[u8; 4], Vec<u8>)], ba: usize| {
+        let mut v = wav(form, fmt, data, extra, b"");
+        v[36..44].copy_from_slice(&((data.len() / ba) as u64).to_le_bytes());
+        v
+    };
+    let chna = |n: usize| {
+        let mut v = Vec::new();
+        v.extend_from_slice(&(n as u16).to_le_bytes());
+        v.extend_from_slice(&(n as u16).to_le_bytes());
+        for t in 0..n {
+            v.extend_from_slice(&((t + 1) as u16).to_le_bytes());
+            v.extend_from_slice(format!("ATU_{:08X}", t + 1).as_bytes());
+            v.extend_from_slice(format!("AT_{:08X}_01", 0x0003_1001 + t).as_bytes());
+            v.extend_from_slice(format!("AP_{:08X}", 0x0003_1001 + t).as_bytes());
+            v.push(0);
+        }
+        v
+    };
+    let axml = |size: usize| {
+        let mut x = b"<?xml version=\"1.0\"?><ebuCoreMain><!-- ".to_vec();
+        x.resize(size.max(60) - 20, b'.');
+        x.extend_from_slice(b" --></ebuCoreMain>\n");
+        x
+    };
+    let mut names = Vec::new();
+    for n in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 24, 32, 48, 64, 128, 255, 256, 257, 512, 1024, 2048, 4095, 4096] {
+        let name = format!("pcm{n:04}.wav");
+        std::fs::write(corpus.join(&name), wav(b"RIFF", &fmt_chunk(n as u16, 48000, 2, 16, 1, None), &pcm(13_000, n, 2, 0, n as u64), &[], b"")).unwrap();
+        names.push((name, n));
+    }
+    for n in [2usize, 6, 10, 16, 64, 118, 128, 256, 1024, 4096] {
+        let name = format!("adm{n:04}.wav");
+        let ext = if n % 4 == 2 { Some((24, 0)) } else { None };
+        std::fs::write(corpus.join(&name), wav64(b"BW64", &fmt_chunk(n as u16, 48000, 3, 24, 1, ext), &pcm(13_000, n, 3, 0, 7 + n as u64), &[(b"axml", axml(4000 + 300 * n)), (b"chna", chna(n)), (b"dbmd", vec![0x11; 500])], 3 * n)).unwrap();
+        names.push((name, n));
+    }
+    for (mb, tag) in [(2usize, "2mb"), (15, "15mb"), (17, "17mb")] {
+        let name = format!("adm0128_axml{tag}.wav");
+        std::fs::write(corpus.join(&name), wav64(b"RF64", &fmt_chunk(128, 48000, 3, 24, 1, None), &pcm(13_000, 128, 3, 0, mb as u64), &[(b"axml", axml(mb << 20)), (b"chna", chna(128)), (b"dbmd", vec![0x22; 500])], 384)).unwrap();
+        names.push((name, 128));
+    }
+    let tmp = base.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (report, summary) = (base.join("report.json"), base.join("summary.md"));
+    let out = Command::new(env!("CARGO_BIN_EXE_wvcrosscheck"))
+        .args(["--tmp", tmp.to_str().unwrap(), "--report", report.to_str().unwrap(), "--summary", summary.to_str().unwrap()])
+        .args(["--modes", "default", "--threads", "2", "--all-decodes"])
+        .arg(&corpus)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "wvcrosscheck failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    let recs = records(&report);
+    for (name, n) in &names {
+        let r = recs.iter().find(|r| r["path"].as_str().unwrap().ends_with(name.as_str())).unwrap_or_else(|| panic!("{name} not in the report"));
+        let m = &r["modes"][0];
+        assert_eq!(r["channels"], *n as u64, "{name}");
+        assert_eq!(m["streams_identical"], true, "{name}: {m}");
+        let big_header = name.ends_with("17mb.wav");
+        assert_eq!(r["status"], if big_header { "limit" } else { "ok" }, "{name}: {r}");
+        for d in m["decodes"].as_array().unwrap() {
+            // a header above 17 metadata blocks is beyond both readers' default limit
+            // (wvtools raises wavpack-rs's); wvcrosscheck classifies it as a limit
+            if !big_header {
+                assert_eq!(d["ok"], true, "{name}: {d}");
+            }
+        }
+        if let Some(c) = m.get("cli") {
+            if *n <= 256 && !name.contains("15mb") && !big_header {
+                assert_eq!(c["identical"], true, "{name}: {c}");
+            } else {
+                assert!(c.get("refused").is_some(), "{name}: the CLI takes at most 256 channels and 4 MB header chunks: {c}");
+            }
+        }
+        println!("  {name}: {n} ch, mask {}, status {}, CLI {}", r["channel_mask"], r["status"], m.get("cli").map(|c| if c["identical"] == true { "identical".to_string() } else { format!("{}", c["refused"]) }).unwrap_or_else(|| "-".into()));
+    }
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "temp directory must be left empty");
+    let _ = std::fs::remove_dir_all(&base);
+}

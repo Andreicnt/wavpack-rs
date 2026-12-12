@@ -230,7 +230,13 @@ The comparison with libwavpack uses wavpack-rs's own encoder configuration on bo
 so it cannot show a configuration that differs from the CLI's (the channel mask, for
 instance). With `--cli`, every mode is also encoded by the `wavpack` program itself:
 
-    wavpack -q -y [-f | -h | -hh] [-xN] [--channel-order=FL,FR,...] FILE -o TMP.wv
+    wavpack -q -y --no-threads [-f | -h | -hh] [-xN] [--channel-order=FL,FR,...] FILE -o TMP.wv
+
+`--no-threads`: by default the program packs mono and stereo files on worker threads, one
+block per thread, each block starting without the previous one's encoder state, so its
+`.wv` depends on the number of CPUs; single-threaded is the reference that wavpack-rs and
+libwavpack's API reproduce. (Multichannel files come out the same either way: there the
+threads split the channels.)
 
 `--channel-order` (the first n of the 18 speakers) is given when wavpack-container fills in
 a mask the header does not give (3 to 18 channels, extensible header with `dwChannelMask`

@@ -189,6 +189,28 @@ pub struct EncodeConfig {
     /// assert_eq!(wavpack_rs::decode(&wv).unwrap().0, quiet);
     /// ```
     pub log2_portable: bool,
+    /// Store the wrapper header the way the `wavpack` program does: it gives the header to
+    /// libwavpack before the configuration (`WavpackAddWrapper()` before
+    /// `WavpackSetConfiguration64()`), so the metadata-only blocks completed while the
+    /// header is added (one per 1,000,000 bytes of header) carry stream version 0x407 and
+    /// an unknown length, as libwavpack writes them before it knows either. Default
+    /// `false`: the library order (configuration first), whose blocks carry the stream's
+    /// version and length. Only a header above 1,000,000 bytes is affected. Both decode
+    /// the same; `wavpack_container::Layout::encode_config` sets this so that its streams
+    /// are the CLI's byte for byte.
+    ///
+    /// ```
+    /// use wavpack_rs::{EncodeConfig, Mode};
+    ///
+    /// let mut cfg = EncodeConfig::new(1, 16, 2, false, 44_100, Mode::Default);
+    /// cfg.wrapper_header = Some(vec![0x55; 1_500_000]);
+    /// cfg.wrapper_before_config = true;
+    /// let wv = wavpack_rs::encode_with(&[1, 2, 3, 4], &cfg)?;
+    /// assert_eq!(u16::from_le_bytes([wv[8], wv[9]]), 0x407); // the first block
+    /// assert_eq!(wavpack_rs::decode(&wv)?.1.wrapper_header.len(), 1_500_000);
+    /// # Ok::<(), wavpack_rs::Error>(())
+    /// ```
+    pub wrapper_before_config: bool,
 }
 
 impl EncodeConfig {
@@ -229,6 +251,7 @@ impl EncodeConfig {
             file_extension: None,
             extra_metadata: Vec::new(),
             log2_portable: false,
+            wrapper_before_config: false,
         }
     }
 
@@ -916,7 +939,15 @@ fn prepare(cfg: &EncodeConfig, total_samples: i64, out: &mut Vec<u8>) -> Result<
     }
     if let Some(h) = &cfg.wrapper_header {
         let id = if cfg.file_format != 0 { ID_ALT_HEADER } else { ID_RIFF_HEADER };
-        add_to_metadata(&mut ctx, id, h, out);
+        if cfg.wrapper_before_config {
+            // what WavpackOpenFileOutput() leaves until WavpackSetConfiguration64()
+            let known = (ctx.stream_version, ctx.total_samples);
+            (ctx.stream_version, ctx.total_samples) = (CUR_STREAM_VERS, -1);
+            add_to_metadata(&mut ctx, id, h, out);
+            (ctx.stream_version, ctx.total_samples) = known;
+        } else {
+            add_to_metadata(&mut ctx, id, h, out);
+        }
     }
     for (id, data) in &cfg.extra_metadata {
         // keep each entry in one sub-block: if it does not fit in the block being filled,
